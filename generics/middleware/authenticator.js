@@ -85,6 +85,7 @@ module.exports = async function (req, res, next, token = '') {
 		'/forms/create',
 		'/forms/update',
 		'/templateTasks/bulkCreate',
+		'/templateTasks/create',
 		'/certificateBaseTemplates/createOrUpdate',
 		'/certificateTemplates/createOrUpdate',
 		'/certificateTemplates/uploadTemplate',

@@ -169,4 +169,48 @@ module.exports = class ProjectTemplateTasks extends Abstract {
 			}
 		})
 	}
+
+	/**
+	 * @api {post} /project/v1/project/templateTasks/create/:projectTemplateId
+	 * Add one simple task at the end of a project template. Only projects created after this get it.
+	 * Extra body keys are saved in the task's metaInformation.
+	 * @apiVersion 1.0.0
+	 * @apiGroup Project Template Tasks
+	 * @apiHeader {String} internal-access-token internal access token
+	 * @apiHeader {String} X-auth-token Authenticity token
+	 * @apiSampleRequest /project/v1/project/templateTasks/create/5f2adc57eb351a5a9c68f403
+	 * @apiParamExample {json} Request:
+	 * { "name": "Organize the Digital Skills Training", "description": "...", "buttonLabel": "Schedule" }
+	 * @apiUse successBody
+	 * @apiUse errorBody
+	 */
+
+	/**
+	 * Create a project template task
+	 * @method
+	 * @name create
+	 * @returns {JSON} returns created project template task.
+	 */
+
+	async create(req) {
+		return new Promise(async (resolve, reject) => {
+			try {
+				let projectTemplateTask = await projectTemplateTasksHelper.create(
+					req.params._id,
+					req.body,
+					req.userDetails
+				)
+
+				projectTemplateTask.result = projectTemplateTask.data
+
+				return resolve(projectTemplateTask)
+			} catch (error) {
+				return reject({
+					status: error.status || HTTP_STATUS_CODE.internal_server_error.status,
+					message: error.message || HTTP_STATUS_CODE.internal_server_error.message,
+					errorObject: error,
+				})
+			}
+		})
+	}
 }

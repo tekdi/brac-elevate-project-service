@@ -334,4 +334,7 @@ module.exports = {
 	CATEGORY_NOT_FOUND_IN_PROJECT: 'Category does not exist in project',
 	PATHWAY_CANNOT_BE_CHANGED:
 		'Pathway cannot be changed because one or more tasks in this pillar have already been completed',
+	PROJECT_TEMPLATE_INVALID_ID: 'Invalid id provided',
+	PROJECT_TEMPLATE_TASK_NAME_REQUIRED: 'Name cannot be empty',
+	PROJECT_TEMPLATE_TASK_CREATED: 'Task added successfully',
 }

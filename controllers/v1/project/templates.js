@@ -706,6 +706,12 @@ module.exports = class ProjectTemplates extends Abstract {
 	async update(req) {
 		return new Promise(async (resolve, reject) => {
 			try {
+				// tasks holds ObjectIds but JSON sends strings (e.g. a reorder), so convert valid ids to keep the array one type
+				if (Array.isArray(req.body.tasks)) {
+					req.body.tasks = req.body.tasks.map((id) =>
+						typeof id === 'string' && UTILS.isValidMongoId(id) ? ObjectId(id) : id
+					)
+				}
 				let projectTemplate = await projectTemplatesHelper.update(
 					req.params._id,
 					req.body,

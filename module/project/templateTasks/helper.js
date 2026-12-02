@@ -959,6 +959,127 @@ module.exports = class ProjectTemplateTasksHelper {
 			}
 		})
 	}
+
+	/**
+	 * Add one simple task at the end of a project template (same as one CSV row of bulkCreate).
+	 * Only projects created after this get it; existing projects keep their copied tasks.
+	 * @method
+	 * @name create
+	 * @param {String} templateId - project template _id
+	 * @param {Object} body - name, description and any extra task data (saved in metaInformation)
+	 * @param {Object} userDetails - logged in user details
+	 * @returns {Object} created task
+	 */
+	static async create(templateId, body = {}, userDetails) {
+		const badRequest = (message) => ({ status: HTTP_STATUS_CODE.bad_request.status, message })
+		if (!UTILS.isValidMongoId(templateId)) {
+			throw badRequest(CONSTANTS.apiResponses.PROJECT_TEMPLATE_INVALID_ID)
+		}
+
+		const name = typeof body.name === 'string' ? body.name.trim() : ''
+		const description = typeof body.description === 'string' ? body.description.trim() : ''
+		if (!name) {
+			throw badRequest(CONSTANTS.apiResponses.PROJECT_TEMPLATE_TASK_NAME_REQUIRED)
+		}
+
+		// Internal-token call: the authenticator puts the validated tenant in tenantAndOrgInfo
+		const tenantId = userDetails.tenantAndOrgInfo.tenantId
+		const userId = userDetails.userInformation.userId
+		const [template] = await projectTemplateQueries.templateDocument(
+			{ _id: templateId, tenantId, isDeleted: false },
+			['_id', 'externalId', 'entityType', 'orgId', 'tasks']
+		)
+		if (!template) {
+			throw badRequest(CONSTANTS.apiResponses.PROJECT_TEMPLATE_NOT_FOUND)
+		}
+
+		const externalId = await _nextTaskExternalId(template, tenantId)
+		// Same columns as a CSV row; extra body keys go to metaInformation, system fields below always win
+		const row = {
+			...body,
+			type: CONSTANTS.common.SIMPLE_TASK_TYPE,
+			name,
+			description: description || name,
+			externalId,
+			sequenceNumber: String((template.tasks || []).length + 1),
+			isDeletable: 'FALSE',
+			hasAParentTask: 'NO',
+			parentTaskOperator: '',
+			parentTaskValue: '',
+			parentTaskId: '',
+			isAnExternalTask: '',
+			minNoOfSubmissionsRequired: '',
+			redirectLink: '',
+			tenantId,
+			orgId: template.orgId,
+			createdBy: userId,
+			updatedBy: userId,
+		}
+
+		// Existing CSV task creation; it also adds the task to the template's tasks
+		const created = await this.createOrUpdateTask(
+			row,
+			template,
+			{},
+			false,
+			{},
+			1,
+			userDetails.userToken,
+			userDetails
+		)
+		if (created.STATUS !== CONSTANTS.apiResponses.SUCCESS) {
+			throw badRequest(created.STATUS || CONSTANTS.apiResponses.PROJECT_TEMPLATE_TASKS_NOT_CREATED)
+		}
+
+		// createOrUpdateTask does not touch taskSequence, which new projects follow
+		await projectTemplateQueries.findOneAndUpdate(
+			{ _id: template._id, tenantId },
+			{ $push: { taskSequence: externalId }, $set: { updatedBy: userId } }
+		)
+
+		return {
+			success: true,
+			message: CONSTANTS.apiResponses.PROJECT_TEMPLATE_TASK_CREATED,
+			data: { _id: created._SYSTEM_ID, externalId, name, description: row.description },
+		}
+	}
+}
+
+/**
+ * Next task externalId following the template's own pattern: FI_TASK_1..3 -> FI_TASK_4.
+ * Uses the most common prefix of the template's numbered tasks and the highest number + 1, skipping ids
+ * already used in the tenant. Falls back to <TEMPLATE_EXTERNAL_ID>_TASK_<n> for a template without them.
+ * @method
+ * @name _nextTaskExternalId
+ * @param {Object} template - project template with externalId and tasks
+ * @param {String} tenantId - tenant id
+ * @returns {String} next task externalId
+ */
+async function _nextTaskExternalId(template, tenantId) {
+	const tasks = (template.tasks || []).length
+		? await projectTemplateTaskQueries.taskDocuments({ _id: { $in: template.tasks }, tenantId }, ['externalId'])
+		: []
+
+	const numbered = tasks
+		.map((task) => /^(.*?)(\d+)$/.exec(task.externalId || ''))
+		.filter(Boolean)
+		.map(([, prefix, number]) => ({ prefix, number: Number(number) }))
+
+	const prefixCounts = numbered.reduce(
+		(counts, { prefix }) => ({ ...counts, [prefix]: (counts[prefix] || 0) + 1 }),
+		{}
+	)
+	const prefix =
+		Object.keys(prefixCounts).sort((a, b) => prefixCounts[b] - prefixCounts[a])[0] || `${template.externalId}_TASK_`
+	let next = Math.max(0, ...numbered.filter((item) => item.prefix === prefix).map((item) => item.number)) + 1
+
+	// externalId is unique per tenant, so skip any number already taken
+	while (
+		(await projectTemplateTaskQueries.taskDocuments({ externalId: `${prefix}${next}`, tenantId }, ['_id'])).length
+	) {
+		next++
+	}
+	return `${prefix}${next}`
 }
 
 /**
