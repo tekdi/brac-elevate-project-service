@@ -241,6 +241,9 @@ module.exports = class ProgramUsersService {
 						: [status]
 
 				filteredEntities = filteredEntities.filter((entity) => statusArray.includes(entity.status))
+			} else {
+				// REASSIGNED entries are history of a participant who moved to another LC: not listed unless asked for
+				filteredEntities = filteredEntities.filter((entity) => entity.status !== 'REASSIGNED')
 			}
 
 			// Filter by search query if provided
@@ -649,7 +652,7 @@ module.exports = class ProgramUsersService {
 				graduated: 0,
 				droppedout: 0,
 				not_eligible: 0,
-				total: entities.length,
+				total: entities.filter((e) => e.status !== 'REASSIGNED').length,
 			}
 
 			entities.forEach((entity) => {

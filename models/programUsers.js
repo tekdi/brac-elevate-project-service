@@ -107,6 +107,7 @@ module.exports = {
 				'COMPLETED',
 				'GRADUATED',
 				'DROPPED_OUT',
+				'REASSIGNED',
 			],
 			index: true,
 			description: 'Current status of program user',

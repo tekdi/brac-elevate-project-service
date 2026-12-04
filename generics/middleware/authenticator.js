@@ -116,6 +116,7 @@ module.exports = async function (req, res, next, token = '') {
 		'/solutions/fetchLinkInternal',
 		'/changeRequests/resolveSupervisor',
 		'/userProjects/updateTaskFromProjectPlan',
+		'/programUsers/reassign',
 	]
 	let performInternalAccessTokenCheck = false
 	let adminHeader = false

@@ -48,6 +48,29 @@ const ObjectId = global.ObjectId || require('mongoose').Types.ObjectId
 
 module.exports = class UserProjectsHelper {
 	/**
+	 * True when `userId` is the coach (programUsers hierarchy level 0) the project's participant is mapped to now.
+	 * The participant is the project's entity (entityInformation.externalId = participant user id).
+	 * @param {Object} project - project document with entityInformation.externalId and programInformation._id
+	 * @param {String} userId - logged-in user
+	 * @returns {Promise<Boolean>}
+	 */
+	static async isCurrentCoachOfProjectParticipant(project, userId) {
+		try {
+			const participantId = project?.entityInformation?.externalId
+			const programId = project?.programInformation?._id
+			if (!participantId || !programId || !userId) return false
+			const [participant] = await programUsersQueries.programUsersDocument(
+				{ userId: String(participantId), programId: programId.toString() },
+				['hierarchy']
+			)
+			const currentCoachId = participant?.hierarchy?.find((h) => h.level === 0)?.id
+			return !!currentCoachId && String(currentCoachId) === String(userId)
+		} catch (error) {
+			return false
+		}
+	}
+
+	/**
 	 * Projects boolean data.
 	 * @method
 	 * @name booleanData
@@ -140,6 +163,7 @@ module.exports = class UserProjectsHelper {
 						'solutionInformation._id',
 						'solutionInformation.externalId',
 						'entityInformation._id',
+						'entityInformation.externalId',
 						'lastDownloadedAt',
 						'appInformation',
 						'status',
@@ -172,11 +196,16 @@ module.exports = class UserProjectsHelper {
 					}
 				} else {
 					// validate user authenticity if the acl.visibility of project is SELf or SPECIFIC
-					if (
+					// A participant's project is owned by the coach who onboarded them. After a reassignment the participant's
+					// current coach (programUsers hierarchy level 0) must be able to edit it too; nobody else gains access.
+					const isOwnerDenied =
 						(userProject[0].acl.visibility == CONSTANTS.common.PROJECT_VISIBILITY_SELF &&
 							!(userProject[0].userId == userId)) ||
 						(userProject[0].acl.visibility == CONSTANTS.common.PROJECT_VISIBILITY_SPECIFIC &&
 							!(userProject[0].acl.hasOwnProperty('users') && userProject[0].acl.users.includes(userId)))
+					if (
+						isOwnerDenied &&
+						!(await UserProjectsHelper.isCurrentCoachOfProjectParticipant(userProject[0], userId))
 					) {
 						throw {
 							status: HTTP_STATUS_CODE.bad_request.status,
@@ -1445,10 +1474,10 @@ module.exports = class UserProjectsHelper {
 				// 2. Determine target Program ID and User ID
 				// If Scenario 2 (IDP), we look up the creator's record via referenceFrom
 				let targetProgramId = isSelfCreated ? project.programId.toString() : project.referenceFrom.toString()
-				const targetUserId = project.createdBy.toString()
+				let targetUserId = project.createdBy.toString()
 
 				// 3. Fetch Program User Document
-				const [programUser] = await programUsersQueries.programUsersDocument(
+				let [programUser] = await programUsersQueries.programUsersDocument(
 					{
 						userId: targetUserId,
 						programId: targetProgramId,
@@ -1460,7 +1489,25 @@ module.exports = class UserProjectsHelper {
 					return { success: true, message: 'No program user mapping found' }
 				}
 
-				const entity = programUser.entities.find((e) => e.entityId === project.entityId)
+				let entity = programUser.entities.find((e) => e.entityId === project.entityId)
+
+				// The project was created by the coach the participant had then. After a reassignment that coach's entry is
+				// only history (REASSIGNED): progress goes to the coach the participant is mapped to now
+				if (entity?.status === 'REASSIGNED') {
+					const [participant] = await programUsersQueries.programUsersDocument(
+						{ userId: entity.userId, programId: targetProgramId },
+						['hierarchy']
+					)
+					const currentLcId = participant?.hierarchy?.find((h) => h.level === 0)?.id
+					if (currentLcId && currentLcId !== targetUserId) {
+						targetUserId = currentLcId
+						;[programUser] = await programUsersQueries.programUsersDocument(
+							{ userId: targetUserId, programId: targetProgramId },
+							['_id', 'entities']
+						)
+						entity = programUser?.entities.find((e) => e.entityId === project.entityId)
+					}
+				}
 				if (!entity) {
 					return { success: true, message: 'Entity not found in program' }
 				}
