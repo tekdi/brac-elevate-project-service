@@ -137,6 +137,11 @@ let enviromentVariables = {
 		message: 'Entity management service name required',
 		optional: false,
 	},
+	NOTIFICATION_SERVICE_BASE_URL: {
+		message: 'Notification service base url required',
+		optional: true,
+		default: 'http://localhost:4000',
+	},
 	SUBMISSION_LEVEL: {
 		message: 'Project submission level required',
 		optional: false,
