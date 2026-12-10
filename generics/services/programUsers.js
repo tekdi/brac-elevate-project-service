@@ -241,6 +241,9 @@ module.exports = class ProgramUsersService {
 						: [status]
 
 				filteredEntities = filteredEntities.filter((entity) => statusArray.includes(entity.status))
+			} else {
+				// REASSIGNED entries are history of a participant who moved to another LC: not listed unless asked for
+				filteredEntities = filteredEntities.filter((entity) => entity.status !== 'REASSIGNED')
 			}
 
 			// Filter by search query if provided
@@ -257,6 +260,32 @@ module.exports = class ProgramUsersService {
 			const paginatedEntities = filteredEntities.slice(skip, skip + limit)
 
 			const userIds = paginatedEntities.map((entity) => entity.userId).filter(Boolean)
+
+			// reassignHistory is recorded on the participant's own programUsers document (set by
+			// reassignParticipants), never copied onto the entity subdocument above, so it has to be
+			// looked up separately and merged in below.
+			let reassignHistoryByUserId = new Map()
+			try {
+				// Key on the programId of the coach document just read: participant documents are not guaranteed to
+				// carry programExternalId, so a programExternalId request would otherwise never find their history
+				const participantFilter = {
+					tenantId: userDetails.userInformation.tenantId,
+					userId: { $in: userIds },
+					programId: String(docData.programId),
+				}
+
+				const participantDocs = await programUsersQueries.programUsersDocument(participantFilter, [
+					'userId',
+					'reassignHistory',
+				])
+				reassignHistoryByUserId = new Map(
+					participantDocs.map((doc) => [doc.userId, doc.reassignHistory || null])
+				)
+			} catch (error) {
+				// Best-effort: a reassignHistory lookup failure shouldn't block the entities list.
+				console.error('[ReassignHistory Lookup Error]', error.message || error)
+			}
+
 			// Fetch user details from user service
 			// Use page=1 and limit=userIds.length because entities are already paginated above;
 			// passing the original page/limit would cause the user service to paginate again and
@@ -326,6 +355,7 @@ module.exports = class ProgramUsersService {
 				return {
 					...entity,
 					hierarchy: entityHierarchy,
+					reassignHistory: reassignHistoryByUserId.get(entity.userId) || null,
 					userDetails: userData || null,
 					pendingChangeRequest: pendingByEntityId.get(entity.entityId) || [],
 				}
@@ -584,6 +614,28 @@ module.exports = class ProgramUsersService {
 	}
 
 	/**
+	 * The coach whose document currently holds an entity (participant) as an active entry. A REASSIGNED entry is
+	 * history, so after a reassignment this is the new coach, not the one that held the participant before.
+	 * @method
+	 * @name findCurrentEntityHolder
+	 * @param {String} programId - program ID (optional)
+	 * @param {String} programExternalId - program external ID (optional)
+	 * @param {String} entityId - entity id of the participant
+	 * @param {String} tenantId - tenant ID
+	 * @returns {String|null} userId of the current coach
+	 */
+	static async findCurrentEntityHolder(programId, programExternalId, entityId, tenantId) {
+		const query = {
+			tenantId,
+			entities: { $elemMatch: { entityId: String(entityId), status: { $ne: 'REASSIGNED' } } },
+		}
+		if (programId) query.programId = String(programId)
+		else if (programExternalId) query.programExternalId = programExternalId
+		const [doc] = await programUsersQueries.programUsersDocument(query, ['userId'])
+		return doc ? doc.userId : null
+	}
+
+	/**
 	 * Update specific fields of an entity within a program user
 	 * @method
 	 * @name updateEntity
@@ -649,7 +701,7 @@ module.exports = class ProgramUsersService {
 				graduated: 0,
 				droppedout: 0,
 				not_eligible: 0,
-				total: entities.length,
+				total: entities.filter((e) => e.status !== 'REASSIGNED').length,
 			}
 
 			entities.forEach((entity) => {

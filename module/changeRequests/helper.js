@@ -509,8 +509,13 @@ module.exports = class ChangeRequestsHelper {
 			changeRequest
 
 		if (action === 'PROGRAM_USER_DROPPING_OUT') {
+			// The participant may have been reassigned after the request was raised: the dropout is applied on the
+			// coach who holds the participant now (the requestor's entry is only history by then)
+			const currentCoachId =
+				(await programUsersService.findCurrentEntityHolder(programId, programExternalId, entityId, tenantId)) ||
+				requestorId
 			await programUsersService.updateEntity(
-				requestorId,
+				currentCoachId,
 				programId,
 				programExternalId,
 				entityId,

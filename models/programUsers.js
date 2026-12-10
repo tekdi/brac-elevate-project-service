@@ -1,4 +1,23 @@
 /**
+ * Reassign History Schema
+ * Recorded on the program user document itself (not inside hierarchy) after a Participant Reassignment
+ */
+const reassignHistorySchema = {
+	sourceLC: {
+		type: String,
+		description: 'User ID of the Linkage Champion the participant was moved from',
+	},
+	targetedLC: {
+		type: String,
+		description: 'User ID of the Linkage Champion the participant was moved to',
+	},
+	reassignedAt: {
+		type: Date,
+		description: 'When this reassignment happened',
+	},
+}
+
+/**
  * Hierarchy Schema
  * Stores the management chain (who reports to whom)
  */
@@ -47,6 +66,11 @@ module.exports = {
 			type: [hierarchySchema],
 			default: [],
 			description: "Management hierarchy (level 0 = direct manager, level 1 = manager's manager, etc.)",
+		},
+		reassignHistory: {
+			type: reassignHistorySchema,
+			required: false,
+			description: 'Present after a Participant Reassignment moved this user to their current hierarchy',
 		},
 
 		// ============================================
@@ -107,6 +131,7 @@ module.exports = {
 				'COMPLETED',
 				'GRADUATED',
 				'DROPPED_OUT',
+				'REASSIGNED',
 			],
 			index: true,
 			description: 'Current status of program user',

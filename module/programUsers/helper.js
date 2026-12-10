@@ -692,6 +692,309 @@ module.exports = class ProgramUsersHelper {
 	}
 
 	/**
+	 * Move participants from one Linkage Champion (LC) to another inside the global LC programme.
+	 * Per participant: remove their entry from the source LC's entities (their real status, e.g. ONBOARDED or
+	 * IN_PROGRESS, is preserved, never overwritten), add that same entry to the target LC's entities, point the
+	 * participant's hierarchy at the target LC (and the target LC's supervisor chain), sets reassignHistory
+	 * { sourceLC, targetedLC, reassignedAt } on the participant document itself (a sibling of hierarchy, not
+	 * inside it), then recalculate both LCs' overview.assigned. A step that fails undoes the earlier steps of
+	 * that participant only.
+	 * @method
+	 * @name reassignParticipants
+	 * @param {Object} bodyData - { tenantId, programId|programExternalId, sourceId, targetId, userIds[], eventType, supervisorId? }
+	 * @returns {Object} { success, status, message, result: { moved[], failed[{ userId, reason }] } }
+	 */
+	static async reassignParticipants(bodyData) {
+		const { tenantId, programId, programExternalId, sourceId, targetId, supervisorId } = bodyData
+		const userIds = [...new Set((bodyData.userIds || []).map(String))]
+		const model = database.models.programUsers
+		const fail = (status, message) => ({ success: false, status, message })
+		try {
+			if (String(sourceId) === String(targetId)) {
+				return fail(HTTP_STATUS_CODE.bad_request.status, 'Source and target Linkage Champion must differ')
+			}
+			const program = await this.checkProgramExists(tenantId, programId, programExternalId)
+			if (!program) return fail(HTTP_STATUS_CODE.not_found.status, 'Program not found')
+			const resolvedProgramId = programId || program._id.toString()
+
+			const findDoc = (userId) =>
+				model.findOne({ userId: String(userId), programId: resolvedProgramId, tenantId }).lean()
+			const source = await findDoc(sourceId)
+			if (!source)
+				return fail(HTTP_STATUS_CODE.not_found.status, 'Source Linkage Champion not found in the programme')
+			// The target must be an LC (org_admin) of the tenant according to the user service
+			const users = await userService.accountSearch([String(targetId)], tenantId, 'all', [], null, 1, 1)
+			const user = users?.success ? users.data?.data?.find((u) => String(u.id) === String(targetId)) : null
+			const isLc = (user?.user_organizations || []).some((org) =>
+				(org.roles || []).some((r) => r.role?.title === CONSTANTS.common.ORG_ADMIN)
+			)
+			if (!isLc) return fail(HTTP_STATUS_CODE.not_found.status, 'Target is not a Linkage Champion of the tenant')
+
+			// An LC that was never assigned anything has no programUsers document yet: create its (empty) one,
+			// like assignUsers does for the people it assigns. It reports to the same supervisor chain as the
+			// source LC; otherwise the moved participants would lose every level above the LC.
+			let target = await findDoc(targetId)
+			if (!target) {
+				// A supervisor may only use LCs already mapped to them: an LC without a document is mapped to nobody, and
+				// creating it here would silently put it under the source LC's supervisor
+				if (supervisorId) {
+					return fail(
+						HTTP_STATUS_CODE.forbidden.status,
+						'Both Linkage Champions must be mapped to the supervisor'
+					)
+				}
+				await model.updateOne(
+					{ userId: String(targetId), programId: resolvedProgramId },
+					{
+						$setOnInsert: {
+							programExternalId: program.externalId,
+							hierarchy: (source.hierarchy || []).map((h) => ({ level: h.level, id: h.id })),
+							entities: [],
+							overview: { assigned: 0 },
+							status: 'ACTIVE',
+							tenantId,
+							orgId: source.orgId,
+							createdBy: String(bodyData.requestedBy || sourceId),
+							updatedBy: String(bodyData.requestedBy || sourceId),
+							createdAt: new Date(),
+						},
+					},
+					{ upsert: true }
+				)
+				target = await findDoc(targetId)
+			}
+
+			// A supervisor may only move participants between LCs mapped to them
+			if (supervisorId) {
+				const managerOf = (lc) => (lc.hierarchy || []).find((h) => h.level === 0)?.id
+				if (
+					String(managerOf(source)) !== String(supervisorId) ||
+					String(managerOf(target)) !== String(supervisorId)
+				) {
+					return fail(
+						HTTP_STATUS_CODE.forbidden.status,
+						'Both Linkage Champions must be mapped to the supervisor'
+					)
+				}
+			}
+
+			// The participant reports to the target LC and to the target LC's own supervisor chain, so the supervisor
+			// of the new coach (not the old one) sees the participant. Only when the target LC has no chain at all
+			// are the participant's existing upper levels kept.
+			const targetChain = (target.hierarchy || []).map((h) => ({ level: h.level + 1, id: h.id }))
+			const buildHierarchy = (currentHierarchy) => {
+				const upper = (currentHierarchy || [])
+					.filter((h) => h.level >= 1)
+					.map((h) => ({ level: h.level, id: h.id }))
+				return [{ level: 0, id: String(targetId) }, ...(targetChain.length ? targetChain : upper)]
+			}
+
+			// Participants that cannot be reassigned: dropped out / not eligible / inactive entity, or a deactivated /
+			// inactive account in the user service (a lookup failure does not block the move)
+			const normStatus = (v) =>
+				String(v ?? '')
+					.trim()
+					.toUpperCase()
+					.replace(/[\s-]+/g, '_')
+			const INELIGIBLE = new Set([
+				'DROPPED_OUT',
+				'DROPOUT',
+				'NOT_ELIGIBLE',
+				'INELIGIBLE',
+				'INACTIVE',
+				'DEACTIVATED',
+			])
+			const blockedAccounts = new Set()
+			try {
+				const accounts = await userService.accountSearch(
+					userIds,
+					tenantId,
+					'all',
+					[],
+					null,
+					1,
+					Math.max(userIds.length, 1)
+				)
+				const accountRows = accounts?.success ? accounts.data?.data || [] : []
+				accountRows.forEach((u) => INELIGIBLE.has(normStatus(u.status)) && blockedAccounts.add(String(u.id)))
+				// An account the user service does not return at all cannot be verified as active: not reassignable
+				if (accounts?.success) {
+					const returned = new Set(accountRows.map((u) => String(u.id)))
+					userIds.forEach((id) => !returned.has(id) && blockedAccounts.add(id))
+				}
+			} catch (accountErr) {
+				console.error('ProgramUsers reassignParticipants account status lookup failed:', accountErr)
+			}
+
+			const moved = []
+			const failed = []
+			// participant user id -> entity id (the id observations / submissions in samiksha are stored under)
+			const entityIds = {}
+			for (const userId of userIds) {
+				let addedToTarget = false
+				let removedFromSource = false
+				let revivedOnTarget = false
+				let entity = null
+				let oldHierarchy = null
+				try {
+					// The participant's own document (status, hierarchy) is read once and reused for every check below
+					const participant = await findDoc(userId)
+					// A live (not REASSIGNED) entry on the target means the participant is already there
+					const alreadyInTarget = await model.exists({
+						_id: target._id,
+						entities: { $elemMatch: { userId, status: { $ne: 'REASSIGNED' } } },
+					})
+					if (alreadyInTarget) {
+						failed.push({
+							userId,
+							reason: 'Participant is already assigned to the target Linkage Champion',
+						})
+						continue
+					}
+					// Read the participant's entry on the source LC (kept as is and re-added to the target). This only reads:
+					// the eligibility checks below run before anything is changed, the atomic claim comes after them.
+					const current = await model
+						.findOne(
+							{
+								_id: source._id,
+								entities: { $elemMatch: { userId, status: { $ne: 'REASSIGNED' } } },
+							},
+							{ 'entities.$': 1 }
+						)
+						.lean()
+					entity = current?.entities?.[0]
+					if (!participant || !entity) {
+						failed.push({
+							userId,
+							reason: 'Participant is not assigned to the source Linkage Champion',
+						})
+						continue
+					}
+					// The status is stored twice (the LC's entity and the participant's own document, kept in step by
+					// updateEntity) plus the account status in the user service: any of them blocks the move
+					if (
+						INELIGIBLE.has(normStatus(entity.status)) ||
+						INELIGIBLE.has(normStatus(participant.status)) ||
+						blockedAccounts.has(userId)
+					) {
+						failed.push({
+							userId,
+							reason: 'Participant is not eligible for reassignment (dropped out, not eligible, inactive or deactivated)',
+						})
+						continue
+					}
+					// A dropout waiting for supervisor approval already takes the participant out of the programme
+					if (
+						entity.entityId &&
+						(await changeRequestsHelper.hasPendingRequest(
+							'PROGRAM_USER_DROPPING_OUT',
+							String(entity.entityId),
+							null
+						))
+					) {
+						failed.push({
+							userId,
+							reason: 'Participant is not eligible for reassignment (dropout request pending approval)',
+						})
+						continue
+					}
+					oldHierarchy = participant.hierarchy || []
+
+					// Claim the source entry FIRST and atomically, by removing it: of two concurrent requests for the
+					// same participant only one pulls it, the other finds nothing left to claim and fails. The
+					// participant's real status (e.g. ONBOARDED, IN_PROGRESS) is never changed to REASSIGNED; they
+					// are simply no longer listed under the source LC.
+					const claimed = await model.updateOne(
+						{
+							_id: source._id,
+							entities: { $elemMatch: { userId, status: { $ne: 'REASSIGNED' } } },
+						},
+						{ $pull: { entities: { userId } }, $set: { updatedAt: new Date() } }
+					)
+					if (!(claimed.modifiedCount ?? claimed.nModified)) {
+						failed.push({
+							userId,
+							reason: 'Participant is not assigned to the source Linkage Champion',
+						})
+						continue
+					}
+					removedFromSource = true
+
+					// Target: push a new entry; if it only holds an old REASSIGNED entry (participant came back), reuse it
+					let added = await model.updateOne(
+						{ _id: target._id, 'entities.userId': { $ne: userId } },
+						{ $push: { entities: entity }, $set: { updatedAt: new Date() } }
+					)
+					if (added.modifiedCount ?? added.nModified) {
+						addedToTarget = true
+					} else {
+						added = await model.updateOne(
+							{ _id: target._id },
+							{ $set: { 'entities.$[e]': entity, updatedAt: new Date() } },
+							{ arrayFilters: [{ 'e.userId': userId, 'e.status': 'REASSIGNED' }] }
+						)
+						if (!(added.modifiedCount ?? added.nModified)) {
+							throw new Error('Participant is already assigned to the target Linkage Champion')
+						}
+						revivedOnTarget = true
+					}
+					// Source entry was already removed above. Record this move as a reassignHistory field on the
+					// participant document itself, alongside (not inside) hierarchy.
+					const reassignHistory = {
+						sourceLC: String(sourceId),
+						targetedLC: String(targetId),
+						reassignedAt: new Date(),
+					}
+					await model.updateOne(
+						{ _id: participant._id },
+						{ $set: { hierarchy: buildHierarchy(oldHierarchy), reassignHistory, updatedAt: new Date() } }
+					)
+					moved.push(userId)
+					if (entity.entityId) entityIds[userId] = String(entity.entityId)
+				} catch (err) {
+					// Undo what this participant already changed, so source/target/participant stay consistent
+					try {
+						if (removedFromSource)
+							await model.updateOne({ _id: source._id }, { $push: { entities: entity } })
+						if (addedToTarget)
+							await model.updateOne({ _id: target._id }, { $pull: { entities: { userId } } })
+						if (revivedOnTarget)
+							await model.updateOne(
+								{ _id: target._id },
+								{ $set: { 'entities.$[e].status': 'REASSIGNED' } },
+								{ arrayFilters: [{ 'e.userId': userId }] }
+							)
+						if (oldHierarchy)
+							await model.updateOne(
+								{ userId, programId: resolvedProgramId, tenantId },
+								{ $set: { hierarchy: oldHierarchy } }
+							)
+					} catch (rollbackErr) {
+						console.error('ProgramUsers reassignParticipants rollback error:', rollbackErr)
+					}
+					failed.push({ userId, reason: err.message || 'Unexpected error' })
+				}
+			}
+
+			if (moved.length)
+				await Promise.all([
+					programUsersService._updateOverviewAsync(source._id),
+					programUsersService._updateOverviewAsync(target._id),
+				])
+
+			return {
+				success: true,
+				status: HTTP_STATUS_CODE.ok.status,
+				message: failed.length ? 'Participants reassigned partially' : 'Participants reassigned successfully',
+				result: { moved, failed, entityIds },
+			}
+		} catch (error) {
+			console.error('ProgramUsers reassignParticipants error:', error)
+			return fail(HTTP_STATUS_CODE.internal_server_error.status, error.message || 'Internal server error')
+		}
+	}
+
+	/**
 	 * Check if logged-in user has the participant assigned in programUsers
 	 * @method
 	 * @name checkParticipantAssigned
