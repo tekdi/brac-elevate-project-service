@@ -147,5 +147,8 @@ module.exports = {
 		{
 			name: { 'hierarchy.id': 1 },
 		},
+		{
+			name: { tenantId: 1, programId: 1, 'hierarchy.id': 1, 'hierarchy.level': 1, status: 1 },
+		},
 	],
 }

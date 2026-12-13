@@ -11,6 +11,8 @@ const programUsersService = require(SERVICES_BASE_PATH + '/programUsers')
 const programQueries = require(DB_QUERY_BASE_PATH + '/programs')
 const userService = require(SERVICES_BASE_PATH + '/users')
 const entityManagementService = require(SERVICES_BASE_PATH + '/entity-management')
+const userExtensionHelper = require(MODULES_BASE_PATH + '/userExtension/helper')
+const userExtensionQueries = require(DB_QUERY_BASE_PATH + '/userExtension')
 const changeRequestsHelper = require(MODULES_BASE_PATH + '/changeRequests/helper')
 
 /**
@@ -560,16 +562,42 @@ module.exports = class ProgramUsersHelper {
 			assignedUserIds.push(managerUserId)
 
 			const assignedUsersWithEntities = []
-			const assignedUsersEntities = await entityManagementService.findEntities(
-				tenantId,
-				assignedUserIds,
-				'metaInformation.externalId'
+			// entityId is stored on the userExtension doc (set when the user is created); only fall back to
+			// the entity service for users that do not have it yet.
+			const extensionDocs = await userExtensionQueries.userExtensionDocument(
+				{
+					tenantId,
+					userId: { $in: assignedUserIds.map(String) },
+					'metaInformation.entityId': { $exists: true, $ne: null },
+				},
+				['userId', 'metaInformation.entityId', 'metaInformation.name']
 			)
-			if (assignedUsersEntities.success) {
-				// Create a Map of externalId -> entity for O(1) lookup
-				const entityMap = new Map(
-					assignedUsersEntities.data.map((entity) => [parseInt(entity.metaInformation.externalId), entity])
+			const entityMap = new Map(
+				extensionDocs.map((doc) => [
+					parseInt(doc.userId),
+					{
+						_id: doc.metaInformation.entityId,
+						metaInformation: { externalId: doc.userId, name: doc.metaInformation?.name },
+					},
+				])
+			)
+			const missingIds = assignedUserIds.filter((id) => !entityMap.has(parseInt(id)))
+			let assignedUsersEntities = { success: true, data: [] }
+			if (missingIds.length > 0) {
+				assignedUsersEntities = await entityManagementService.findEntities(
+					tenantId,
+					missingIds,
+					'metaInformation.externalId'
 				)
+			}
+			if (assignedUsersEntities.success) {
+				assignedUsersEntities.data.forEach((entity) => {
+					entityMap.set(parseInt(entity.metaInformation.externalId), entity)
+					// remember it so the next assignment skips the entity service
+					userExtensionHelper
+						.saveEntityReference(entity.metaInformation.externalId, tenantId, entity._id, entity.entityType)
+						.catch(() => {})
+				})
 
 				// Process each user: use existing entity or create new one
 				for (const user of usersData) {
@@ -589,7 +617,8 @@ module.exports = class ProgramUsersHelper {
 						// Create entity for user
 						let userRoles = user.user_organizations[0].roles.map((role) => role.role.title) || []
 						// remove admin role
-						userRoles = userRoles.filter((role) => role !== 'admin')
+						// admin and mentor (support provider) never get an entity
+						userRoles = userRoles.filter((role) => role !== 'admin' && role !== 'mentor')
 						const entityType = userRolesToEntityTypeMap[userRoles[0]]
 						if (entityType) {
 							const entityResult = await entityManagementService.addEntity(
@@ -604,6 +633,9 @@ module.exports = class ProgramUsersHelper {
 							)
 
 							if (entityResult.success) {
+								userExtensionHelper
+									.saveEntityReference(user.id, tenantId, entityResult.data[0]._id, entityType)
+									.catch(() => {})
 								if (userId !== parseInt(managerUserId)) {
 									assignedUsersWithEntities.push({
 										userId: entityResult.data[0].metaInformation.externalId,
@@ -655,6 +687,12 @@ module.exports = class ProgramUsersHelper {
 							},
 						],
 						status: assignedUsersStatus,
+						// The assigned user's own doc is the source for list queries: keep what the
+						// lists need (entityId, name) here instead of reading the manager's entities[]
+						metaInformation: {
+							entityId: assignedUser.entityId,
+							name: assignedUser.name,
+						},
 					}
 					if (managerResult.result.hierarchy && managerResult.result.hierarchy.length > 0) {
 						for (const hierarchy of managerResult.result.hierarchy) {
@@ -816,6 +854,20 @@ module.exports = class ProgramUsersHelper {
 					message: updateResult.message || 'Failed to update participant profile',
 					error: updateResult.error,
 				}
+			}
+
+			// Write-through: user-service is updated, now refresh the userExtension profile snapshot.
+			// Best effort - the Kafka user-update consumer and the backfill reconcile any miss.
+			try {
+				await userExtensionHelper.syncProfile(entityId, tenantId, updateData, {
+					orgId,
+					actor: loggedInUserId,
+				})
+			} catch (syncError) {
+				console.error(
+					'[updateEntityProfile] userExtension profile sync failed:',
+					syncError.message || syncError
+				)
 			}
 
 			if (coachUserId && updateData?.name) {

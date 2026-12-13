@@ -3,6 +3,8 @@ const userService = require(GENERICS_FILES_PATH + '/services/users')
 const userExtensionsQueries = require(DB_QUERY_BASE_PATH + '/userExtension')
 const kafkaProducersHelper = require(GENERICS_FILES_PATH + '/kafka/producers')
 const programQueries = require(DB_QUERY_BASE_PATH + '/programs')
+const { buildMetaInformation } = require('./profileSnapshot')
+const entityManagementService = require(GENERICS_FILES_PATH + '/services/entity-management')
 /**
  * UserExtensionHelper
  * @class
@@ -877,6 +879,117 @@ module.exports = class UserExtensionHelper {
 				return reject(error)
 			}
 		})
+	}
+
+	static buildMetaInformation(user = {}) {
+		return buildMetaInformation(user)
+	}
+
+	/**
+	 * Upsert the profile snapshot (metaInformation) of a user. Keys are merged one by one so
+	 * partial updates do not wipe the rest of the snapshot.
+	 * @method
+	 * @name syncProfile
+	 * @param {String|Number} userId
+	 * @param {String} tenantId
+	 * @param {Object} profile - user data (see buildMetaInformation)
+	 * @param {Object} [options]
+	 * @param {String} [options.orgId] - organization code, needed only when the document is created
+	 * @param {String} [options.actor='SYSTEM'] - id of the user making the change
+	 * @returns {Promise<Object>} updated userExtension document
+	 */
+	static async syncProfile(userId, tenantId, profile, { orgId, actor = 'SYSTEM' } = {}) {
+		if (!userId || !tenantId) throw new Error('userId and tenantId are required to sync a user profile')
+		const info = this.buildMetaInformation(profile)
+		const resolvedOrgId = orgId || info.organizationCode
+		const set = { updatedBy: String(actor), metaSyncedAt: new Date() }
+		Object.keys(info).forEach((key) => {
+			set[`metaInformation.${key}`] = info[key]
+		})
+		const setOnInsert = {
+			userId: String(userId),
+			tenantId,
+			externalId: `${tenantId}-${resolvedOrgId || 'NA'}-${userId}`,
+			createdBy: String(actor),
+			orgIds: resolvedOrgId ? [resolvedOrgId] : [],
+		}
+		const doc = await userExtensionsQueries.findAndUpdate(
+			{ userId: String(userId), tenantId },
+			{ $set: set, $setOnInsert: setOnInsert },
+			{ new: true, upsert: true, setDefaultsOnInsert: true }
+		)
+		// The entity is created by the user-creation flow; link it here (best effort - on create the
+		// entity may not exist yet, assignUsers / the backfill link it later).
+		if (doc && !doc.metaInformation?.entityId) {
+			try {
+				const ref = await this.resolveEntityReference(userId, tenantId)
+				if (ref) doc.metaInformation = { ...doc.metaInformation, ...ref }
+			} catch (e) {
+				console.error('[userExtension] entity lookup failed:', e.message || e)
+			}
+		}
+		return doc
+	}
+
+	/**
+	 * Make sure a (minimal) userExtension document exists for the user.
+	 * @method
+	 * @name ensureExtension
+	 * @param {String|Number} userId
+	 * @param {String} tenantId
+	 */
+	static async ensureExtension(userId, tenantId) {
+		return userExtensionsQueries.findAndUpdate(
+			{ userId: String(userId), tenantId },
+			{
+				$setOnInsert: {
+					userId: String(userId),
+					tenantId,
+					externalId: `${tenantId}-NA-${userId}`,
+					createdBy: 'SYSTEM',
+					updatedBy: 'SYSTEM',
+					orgIds: [],
+				},
+			},
+			{ new: true, upsert: true, setDefaultsOnInsert: true }
+		)
+	}
+
+	/**
+	 * Remember the entity-management entity of a user on its userExtension doc.
+	 * @method
+	 * @name saveEntityReference
+	 * @param {String|Number} userId
+	 * @param {String} tenantId
+	 * @param {String} entityId - entity _id
+	 * @param {String} [entityType]
+	 */
+	static async saveEntityReference(userId, tenantId, entityId, entityType) {
+		if (!userId || !tenantId || !entityId) return null
+		const set = { 'metaInformation.entityId': String(entityId) }
+		if (entityType) set['metaInformation.entityType'] = String(entityType)
+		return userExtensionsQueries.findAndUpdate({ userId: String(userId), tenantId }, { $set: set })
+	}
+
+	/**
+	 * Find the entity created for a user in entity-management (externalId = userId) and store it
+	 * on the userExtension doc. Resolves null if the entity does not exist (yet).
+	 * @method
+	 * @name resolveEntityReference
+	 * @param {String|Number} userId
+	 * @param {String} tenantId
+	 */
+	static async resolveEntityReference(userId, tenantId) {
+		const res = await entityManagementService.findEntities(
+			tenantId,
+			[String(userId), parseInt(userId)].filter((v) => v === v),
+			'metaInformation.externalId',
+			['_id', 'entityType', 'metaInformation.externalId']
+		)
+		const entity = res?.success && Array.isArray(res.data) ? res.data[0] : null
+		if (!entity) return null
+		await this.saveEntityReference(userId, tenantId, entity._id, entity.entityType)
+		return { entityId: String(entity._id), entityType: entity.entityType }
 	}
 
 	/**

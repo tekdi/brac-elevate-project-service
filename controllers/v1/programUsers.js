@@ -94,7 +94,7 @@ module.exports = class ProgramUsers extends Abstract {
 				const validSortOrder = ['asc', 'desc']
 				const finalSortOrder = validSortOrder.includes((sortOrder || '').toLowerCase())
 					? sortOrder.toUpperCase()
-					: 'DESC'
+					: 'ASC'
 
 				if (
 					!userId &&
@@ -165,7 +165,7 @@ module.exports = class ProgramUsers extends Abstract {
 				const validSortOrder = ['asc', 'desc']
 				const finalSortOrder = validSortOrder.includes((sortOrder || '').toLowerCase())
 					? sortOrder.toUpperCase()
-					: 'DESC'
+					: 'ASC'
 
 				if (!programId && !programExternalId) {
 					return reject({

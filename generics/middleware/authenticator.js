@@ -112,6 +112,7 @@ module.exports = async function (req, res, next, token = '') {
 		'/organizationExtension/createOrUpdate',
 		'/organizationExtension/updateRelatedOrgs',
 		'/userExtension/update',
+		'/userExtension/linkEntity',
 		'/solutions/fetchLinkInternal',
 		'/changeRequests/resolveSupervisor',
 		//'/programUsers/createOrUpdate',
