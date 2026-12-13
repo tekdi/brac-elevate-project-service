@@ -159,4 +159,78 @@ module.exports = class UserExtension extends Abstract {
 			}
 		})
 	}
+
+	/**
+	 * Write-through of a user's profile into userExtension.metaInformation.
+	 * Called by the portal AFTER user-service has been updated successfully.
+	 * @method
+	 * @name updateProfile
+	 * @param {Object} req - request data.
+	 * @param {Object} req.body - { userId, profile: { name, phone, province, site, work_provinces, work_sites, roles, ... } }
+	 * @returns {Object} updated metaInformation
+	 */
+	updateProfile(req) {
+		return new Promise(async (resolve, reject) => {
+			try {
+				const { userId, profile } = req.body || {}
+				if (!userId || !profile || typeof profile !== 'object') {
+					throw {
+						status: HTTP_STATUS_CODE.bad_request.status,
+						message: 'userId and profile are required',
+					}
+				}
+				const { userInformation } = req.userDetails
+				const doc = await userExtensionHelper.syncProfile(userId, userInformation.tenantId, profile, {
+					orgId: userInformation.organizationCode || userInformation.orgId,
+					actor: userInformation.userId,
+				})
+				return resolve({
+					message: 'User profile synced successfully',
+					result: { userId: doc?.userId, synced: true },
+				})
+			} catch (error) {
+				return reject({
+					status: error.status || HTTP_STATUS_CODE.internal_server_error.status,
+					message: error.message || HTTP_STATUS_CODE.internal_server_error.message,
+					errorObject: error,
+				})
+			}
+		})
+	}
+
+	/**
+	 * Link a user's entity (created in entity-management) to the user's userExtension document.
+	 * Internal call from entity-management right after it creates the entity.
+	 * @method
+	 * @name linkEntity
+	 * @param {Object} req - request data.
+	 * @param {Object} req.body - { userId, tenantId, entityId, entityType }
+	 * @returns {Object} link result
+	 */
+	linkEntity(req) {
+		return new Promise(async (resolve, reject) => {
+			try {
+				const { userId, tenantId, entityId, entityType } = req.body || {}
+				if (!userId || !tenantId || !entityId) {
+					throw {
+						status: HTTP_STATUS_CODE.bad_request.status,
+						message: 'userId, tenantId and entityId are required',
+					}
+				}
+				// make sure the doc exists (the user may have no userExtension yet), then store the link
+				await userExtensionHelper.ensureExtension(userId, tenantId)
+				await userExtensionHelper.saveEntityReference(userId, tenantId, entityId, entityType)
+				return resolve({
+					message: 'Entity linked to user successfully',
+					result: { userId: String(userId), entityId: String(entityId), entityType },
+				})
+			} catch (error) {
+				return reject({
+					status: error.status || HTTP_STATUS_CODE.internal_server_error.status,
+					message: error.message || HTTP_STATUS_CODE.internal_server_error.message,
+					errorObject: error,
+				})
+			}
+		})
+	}
 }

@@ -184,4 +184,111 @@ module.exports = class UserExtension {
 			}
 		})
 	}
+
+	/**
+	 * Users (from the profile snapshot) NOT yet assigned in a program: LEFT anti-join userExtension -> programUsers.
+	 * A user is "unassigned" when there is no programUsers document for the program, or - when roles are given
+	 * (coach / participant lists) - the document exists but its hierarchy is empty (e.g. a coach that has
+	 * participants but no supervisor yet).
+	 * @method
+	 * @name listUnassignedWithProfile
+	 * @param {Object} params
+	 * @param {String} params.tenantId
+	 * @param {String} [params.programId]
+	 * @param {String} [params.programExternalId]
+	 * @param {Array<String>} [params.roles] - role titles to include; empty = any role
+	 * @param {String} [params.search]
+	 * @param {Object} [params.meta] - profile filters; `province` / `site` also match a staff member's work_* arrays
+	 * @returns {Promise<{data: Array, total: Number}>}
+	 */
+	static listUnassignedWithProfile({
+		tenantId,
+		programId,
+		programExternalId,
+		roles = [],
+		search = '',
+		meta = {},
+		sortOrder = 'asc',
+		skip = 0,
+		limit = 20,
+	}) {
+		return new Promise(async (resolve, reject) => {
+			try {
+				const match = { tenantId, 'metaInformation.status': { $ne: 'INACTIVE' } }
+				if (roles.length > 0) match['metaInformation.roles'] = { $in: roles }
+				const and = []
+				if (search && String(search).trim()) {
+					const escaped = String(search)
+						.trim()
+						.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+					const rx = new RegExp(escaped, 'i')
+					and.push({ $or: [{ 'metaInformation.name_lower': rx }, { 'metaInformation.username': rx }] })
+				}
+				Object.keys(meta || {}).forEach((key) => {
+					const value = meta[key]
+					if (value === undefined || value === null || value === '') return
+					const values = (Array.isArray(value) ? value : [value]).map(String)
+					const clauses = [{ [`metaInformation.${key}`]: { $in: values } }]
+					if (key === 'province' || key === 'site') {
+						clauses.push({ [`metaInformation.work_${key}s`]: { $in: values } })
+					}
+					and.push({ $or: clauses })
+				})
+				if (and.length > 0) match.$and = and
+
+				const programMatch = {}
+				if (programId) programMatch.programId = String(programId)
+				else if (programExternalId) programMatch.programExternalId = programExternalId
+
+				const assignedCondition =
+					roles.length > 0 ? { $gt: [{ $size: { $ifNull: ['$mapped.hierarchy', []] } }, 0] } : true
+				const pipeline = [
+					{ $match: match },
+					{
+						$lookup: {
+							from: database.models.programUsers.collection.name,
+							let: { uid: '$userId' },
+							pipeline: [
+								{
+									$match: {
+										...programMatch,
+										tenantId,
+										$expr: { $eq: ['$userId', '$$uid'] },
+									},
+								},
+								{ $project: { _id: 0, hierarchy: 1 } },
+								{ $limit: 1 },
+							],
+							as: 'mapped',
+						},
+					},
+					{ $addFields: { mapped: { $arrayElemAt: ['$mapped', 0] } } },
+					// keep when there is no programUsers doc, or (role lists) the doc has no manager yet
+					{
+						$match: {
+							$expr: {
+								$or: [{ $eq: [{ $type: '$mapped' }, 'missing'] }, { $not: [assignedCondition] }],
+							},
+						},
+					},
+					{
+						$sort: {
+							'metaInformation.name_lower': String(sortOrder).toLowerCase() === 'desc' ? -1 : 1,
+							_id: 1,
+						},
+					},
+					{
+						$facet: {
+							data: [{ $skip: skip }, { $limit: limit }, { $project: { userId: 1, metaInformation: 1 } }],
+							total: [{ $count: 'count' }],
+						},
+					},
+				]
+				const [res] = await database.models.userExtension.aggregate(pipeline)
+				return resolve({ data: res?.data || [], total: res?.total?.[0]?.count || 0 })
+			} catch (error) {
+				return reject(error)
+			}
+		})
+	}
 }

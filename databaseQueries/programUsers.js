@@ -477,4 +477,153 @@ module.exports = class programUsers {
 			}
 		})
 	}
+
+	/**
+	 * Users assigned to a manager (coach / supervisor) joined with their userExtension profile snapshot.
+	 * Source: the assigned users' OWN programUsers documents (hierarchy[level].id = manager), so search,
+	 * meta filters, sorting and pagination all happen in Mongo.
+	 * Join with userExtension is INNER when search/meta filters are used (they need the snapshot) and
+	 * LEFT otherwise (users without a snapshot yet still show up, with an empty profile).
+	 * @method
+	 * @name listAssignedWithProfile
+	 * @param {Object} params
+	 * @param {String} params.tenantId
+	 * @param {String} [params.programId]
+	 * @param {String} [params.programExternalId]
+	 * @param {String} [params.managerId] - id found in the assigned user's hierarchy (omit for every user of the program)
+	 * @param {Array} [params.userIds] - restrict to these user ids (numbers are fine, matched as strings)
+	 * @param {Boolean} [params.fullDoc] - return the whole programUsers doc (minus entities[]) instead of the list subset
+	 * @param {Number} [params.level] - hierarchy level the manager must sit at (0 = direct manager)
+	 * @param {String|Array} [params.status] - comma separated or array
+	 * @param {String} [params.search] - matched against name/username (case-insensitive)
+	 * @param {Object} [params.meta] - profile filters e.g. { province: id, site: id|[ids] }
+	 * @returns {Promise<{data: Array, total: Number}>}
+	 */
+	static listAssignedWithProfile({
+		tenantId,
+		programId,
+		programExternalId,
+		managerId,
+		userIds,
+		fullDoc = false,
+		level,
+		status,
+		search = '',
+		meta = {},
+		sortBy = 'name',
+		sortOrder = 'asc',
+		skip = 0,
+		limit = 20,
+	}) {
+		return new Promise(async (resolve, reject) => {
+			try {
+				const match = { tenantId }
+				if (programId) match.programId = String(programId)
+				else if (programExternalId) match.programExternalId = programExternalId
+				if (managerId !== undefined && managerId !== null) {
+					const elem = { id: String(managerId) }
+					if (level !== undefined && level !== null) elem.level = level
+					match.hierarchy = { $elemMatch: elem }
+				}
+				if (Array.isArray(userIds) && userIds.length > 0) match.userId = { $in: userIds.map(String) }
+
+				const statusArray =
+					typeof status === 'string'
+						? status
+								.split(',')
+								.map((s) => s.trim())
+								.filter(Boolean)
+						: Array.isArray(status)
+						? status
+						: []
+				if (statusArray.length > 0) match.status = { $in: statusArray }
+
+				const profileMatch = {}
+				const escapeRegex = (v) => String(v).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+				if (search && String(search).trim()) {
+					const rx = new RegExp(escapeRegex(String(search).trim()), 'i')
+					profileMatch.$or = [{ 'profile.name_lower': rx }, { 'profile.username': rx }, { userId: rx }]
+				}
+				Object.keys(meta || {}).forEach((key) => {
+					const value = meta[key]
+					if (value === undefined || value === null || value === '') return
+					const values = Array.isArray(value) ? value : [value]
+					profileMatch[`profile.${key}`] = { $in: values.map(String) }
+				})
+				const needsProfile = Object.keys(profileMatch).length > 0
+
+				const sortDir = String(sortOrder).toLowerCase() === 'desc' ? -1 : 1
+				// fields that belong to the programUsers doc itself; everything else sorts on the profile
+				const DOC_SORT_FIELDS = ['status', 'userId', 'createdAt', 'updatedAt']
+				const sortField =
+					sortBy === 'name' || !sortBy
+						? 'profile.name_lower'
+						: DOC_SORT_FIELDS.includes(sortBy) || sortBy.includes('.')
+						? sortBy
+						: `profile.${sortBy}`
+
+				const pipeline = [
+					{ $match: match },
+					{
+						$lookup: {
+							from: database.models.userExtension.collection.name,
+							let: { uid: '$userId' },
+							pipeline: [
+								{
+									$match: {
+										$expr: {
+											$and: [{ $eq: ['$userId', '$$uid'] }, { $eq: ['$tenantId', tenantId] }],
+										},
+									},
+								},
+								{ $project: { _id: 0, metaInformation: 1 } },
+							],
+							as: 'profile',
+						},
+					},
+					{ $unwind: { path: '$profile', preserveNullAndEmptyArrays: !needsProfile } },
+					{ $addFields: { profile: '$profile.metaInformation' } },
+					// name sort key: profile name, else the name kept on the program record; users with neither go last
+					{
+						$addFields: {
+							_sortName: {
+								$toLower: {
+									$ifNull: ['$profile.name_lower', { $ifNull: ['$metaInformation.name', ''] }],
+								},
+							},
+						},
+					},
+					{ $addFields: { _sortNameMissing: { $cond: [{ $eq: ['$_sortName', ''] }, 1, 0] } } },
+				]
+				if (needsProfile) pipeline.push({ $match: profileMatch })
+				pipeline.push(
+					{
+						$sort:
+							sortField === 'profile.name_lower'
+								? { _sortNameMissing: 1, _sortName: sortDir, _id: 1 }
+								: { [sortField]: sortDir, _id: 1 },
+					},
+					{
+						$facet: {
+							data: [
+								{ $skip: skip },
+								{ $limit: limit },
+								{
+									$project: fullDoc
+										? { entities: 0, _sortName: 0, _sortNameMissing: 0 }
+										: { userId: 1, status: 1, hierarchy: 1, metaInformation: 1, profile: 1 },
+								},
+							],
+							total: [{ $count: 'count' }],
+						},
+					}
+				)
+
+				const [res] = await database.models.programUsers.aggregate(pipeline)
+				return resolve({ data: res?.data || [], total: res?.total?.[0]?.count || 0 })
+			} catch (error) {
+				return reject(error)
+			}
+		})
+	}
 }

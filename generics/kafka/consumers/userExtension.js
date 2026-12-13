@@ -152,6 +152,33 @@ const messageReceived = function (message) {
 				parsedMessage.eventType // Ensure eventType field exists
 			) {
 				const { eventType, oldValues = {}, newValues = {} } = parsedMessage
+
+				// Keep the userExtension profile snapshot (metaInformation) in sync with user-service.
+				// Best effort: must never block the role-removal / delete handling below.
+				if (
+					eventType === CONSTANTS.common.CREATE_EVENT_TYPE ||
+					eventType === CONSTANTS.common.UPDATE_EVENT_TYPE ||
+					eventType === 'bulk-update'
+				) {
+					try {
+						const tenantCode = newValues.tenant_code || oldValues.tenant_code || parsedMessage.tenant_code
+						if (parsedMessage.entityId && tenantCode) {
+							// update events carry only changed fields; merge keys present in newValues
+							const profile =
+								eventType === CONSTANTS.common.CREATE_EVENT_TYPE
+									? { ...oldValues, ...newValues }
+									: newValues
+							if (eventType === CONSTANTS.common.CREATE_EVENT_TYPE || Object.keys(profile).length > 0) {
+								await userExtensionHelper.syncProfile(parsedMessage.entityId, tenantCode, {
+									id: parsedMessage.entityId,
+									...profile,
+								})
+							}
+						}
+					} catch (syncError) {
+						console.error('[userExtension consumer] profile sync failed:', syncError.message || syncError)
+					}
+				}
 				// Handle only UPDATE events
 				if (eventType === CONSTANTS.common.UPDATE_EVENT_TYPE || eventType === 'bulk-update') {
 					let removedRoleTitles = []

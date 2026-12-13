@@ -8,8 +8,17 @@ const { result } = require('lodash')
 const changeRequests = require('../../models/changeRequests')
 
 const programUsersQueries = require(DB_QUERY_BASE_PATH + '/programUsers')
+const { labelUserDetails } = require(GENERICS_FILES_PATH + '/services/entityLabels')
+const { toUserDetails } = require(MODULES_BASE_PATH + '/userExtension/profileSnapshot')
+const userExtensionQueries = require(DB_QUERY_BASE_PATH + '/userExtension')
 const userService = require(GENERICS_FILES_PATH + '/services/users')
 const changeRequestsService = require(GENERICS_FILES_PATH + '/services/changeRequests')
+
+// PROGRAM_USERS_LIST_SOURCE=extension (any letter case) reads lists from userExtension/programUsers instead of accountSearch
+const useExtensionListSource = () =>
+	String(process.env.PROGRAM_USERS_LIST_SOURCE || '')
+		.trim()
+		.toLowerCase() === 'extension'
 
 module.exports = class ProgramUsersService {
 	/**
@@ -211,79 +220,116 @@ module.exports = class ProgramUsersService {
 				}
 			}
 
-			// Get entities from the found document
-			let filteredEntities = docData.entities || []
+			let paginatedEntities
+			let totalCount
+			let usersById = new Map()
 
-			// Filter by specific entityId if provided
-			if (entityId) {
-				filteredEntities = filteredEntities.filter(
-					(entity) => entity.userId === entityId || entity.entityId === entityId
-				)
-				if (filteredEntities.length === 0) {
+			if (useExtensionListSource() && !entityId) {
+				// Participants' own programUsers docs (hierarchy level 0 = this coach) joined with the
+				// userExtension profile snapshot: filter, search, sort and paginate in one Mongo query.
+				const page_ = await programUsersQueries.listAssignedWithProfile({
+					tenantId: userDetails.userInformation.tenantId,
+					programId,
+					programExternalId,
+					managerId: immediateCoachId,
+					level: 0,
+					status,
+					search: searchQuery,
+					meta,
+					sortBy,
+					sortOrder,
+					skip,
+					limit,
+				})
+				totalCount = page_.total
+				paginatedEntities = page_.data.map((row) => {
+					const { metaInformation: rowMeta = {}, profile = {} } = row
+					usersById.set(String(row.userId), toUserDetails(profile, row.userId))
 					return {
+						...rowMeta,
+						userId: row.userId,
+						name: rowMeta.name || info.name,
+						entityId: rowMeta.entityId || info.entityId,
+						status: row.status,
+					}
+				})
+				await labelUserDetails(userDetails.userInformation.tenantId, [...usersById.values()])
+			} else {
+				// Get entities from the found document
+				let filteredEntities = docData.entities || []
+
+				// Filter by specific entityId if provided
+				if (entityId) {
+					filteredEntities = filteredEntities.filter(
+						(entity) => entity.userId === entityId || entity.entityId === entityId
+					)
+					if (filteredEntities.length === 0) {
+						return {
+							status: 200,
+							message: 'Entity not found',
+							data: { data: [], overview: docData.overview || {} },
+							result: { data: [], overview: docData.overview || {} },
+						}
+					}
+				}
+
+				// Filter by status if provided (supports comma-separated values)
+				if (status) {
+					// Parse comma-separated status values into an array
+					const statusArray =
+						typeof status === 'string'
+							? status
+									.split(',')
+									.map((s) => s.trim())
+									.filter((s) => s.length > 0)
+							: [status]
+
+					filteredEntities = filteredEntities.filter((entity) => statusArray.includes(entity.status))
+				}
+
+				// Filter by search query if provided
+				if (searchQuery) {
+					const lowerSearch = searchQuery.toLowerCase()
+					filteredEntities = filteredEntities.filter((entity) => {
+						// Assuming entity has a 'name' field to search against
+						return entity.name && entity.name.toLowerCase().includes(lowerSearch)
+					})
+				}
+
+				// Apply pagination
+				totalCount = filteredEntities.length
+				paginatedEntities = filteredEntities.slice(skip, skip + limit)
+
+				const userIds = paginatedEntities.map((entity) => entity.userId).filter(Boolean)
+				// Fetch user details from user service
+				// Use page=1 and limit=userIds.length because entities are already paginated above;
+				// passing the original page/limit would cause the user service to paginate again and
+				// skip results (e.g. page=2 with 5 IDs would skip all 5 and return nothing).
+				const { success, data } =
+					(await userService.accountSearch(
+						userIds,
+						userDetails.userInformation.tenantId,
+						'all',
+						[],
+						searchQuery,
+						1,
+						Math.max(userIds.length, 1),
+						meta,
+						sortBy,
+						sortOrder
+					)) || {}
+
+				// Throw error if no valid users returned from service
+				if (!success || !data || data.count === 0) {
+					return {
+						success: true,
 						status: 200,
-						message: 'Entity not found',
+						message: 'No valid users found for the provided entity user IDs.',
 						data: { data: [], overview: docData.overview || {} },
 						result: { data: [], overview: docData.overview || {} },
 					}
 				}
-			}
-
-			// Filter by status if provided (supports comma-separated values)
-			if (status) {
-				// Parse comma-separated status values into an array
-				const statusArray =
-					typeof status === 'string'
-						? status
-								.split(',')
-								.map((s) => s.trim())
-								.filter((s) => s.length > 0)
-						: [status]
-
-				filteredEntities = filteredEntities.filter((entity) => statusArray.includes(entity.status))
-			}
-
-			// Filter by search query if provided
-			if (searchQuery) {
-				const lowerSearch = searchQuery.toLowerCase()
-				filteredEntities = filteredEntities.filter((entity) => {
-					// Assuming entity has a 'name' field to search against
-					return entity.name && entity.name.toLowerCase().includes(lowerSearch)
-				})
-			}
-
-			// Apply pagination
-			const totalCount = filteredEntities.length
-			const paginatedEntities = filteredEntities.slice(skip, skip + limit)
-
-			const userIds = paginatedEntities.map((entity) => entity.userId).filter(Boolean)
-			// Fetch user details from user service
-			// Use page=1 and limit=userIds.length because entities are already paginated above;
-			// passing the original page/limit would cause the user service to paginate again and
-			// skip results (e.g. page=2 with 5 IDs would skip all 5 and return nothing).
-			const { success, data } =
-				(await userService.accountSearch(
-					userIds,
-					userDetails.userInformation.tenantId,
-					'all',
-					[],
-					searchQuery,
-					1,
-					Math.max(userIds.length, 1),
-					meta,
-					sortBy,
-					sortOrder
-				)) || {}
-
-			// Throw error if no valid users returned from service
-			if (!success || !data || data.count === 0) {
-				return {
-					success: true,
-					status: 200,
-					message: 'No valid users found for the provided entity user IDs.',
-					data: { data: [], overview: docData.overview || {} },
-					result: { data: [], overview: docData.overview || {} },
-				}
+				data.data.forEach((user) => usersById.set(String(user.id), user))
 			}
 
 			const entityHierarchy = {
@@ -322,7 +368,7 @@ module.exports = class ProgramUsersService {
 
 			// Map accountSearch data with entity data from docData and filter by searchQuery
 			const filteredData = paginatedEntities.map((entity) => {
-				const userData = data.data.find((user) => user.id == entity.userId)
+				const userData = usersById.get(String(entity.userId))
 				return {
 					...entity,
 					hierarchy: entityHierarchy,
@@ -381,6 +427,40 @@ module.exports = class ProgramUsersService {
 					message: 'Either programId or programExternalId is required',
 					data: { data: [], count: 0, total: 0 },
 					result: { data: [], count: 0, total: 0 },
+				}
+			}
+
+			if (useExtensionListSource()) {
+				// Program users joined with the userExtension profile snapshot: search (name/username/id),
+				// profile filters, sorting and paging all happen in Mongo.
+				const page_ = await programUsersQueries.listAssignedWithProfile({
+					tenantId: userDetails.userInformation.tenantId,
+					programId,
+					programExternalId,
+					userIds,
+					fullDoc: true,
+					status,
+					search: searchQuery,
+					meta,
+					sortBy,
+					sortOrder,
+					skip: (page - 1) * limit,
+					limit,
+				})
+				const rows = page_.data.map(({ profile, ...doc }) => {
+					const details = toUserDetails(profile, doc.userId)
+					return details ? { ...doc, userDetails: details } : doc
+				})
+				await labelUserDetails(
+					userDetails.userInformation.tenantId,
+					rows.map((r) => r.userDetails)
+				)
+				return {
+					status: 200,
+					message: 'Program users fetched successfully',
+					data: { data: rows, count: rows.length, total: page_.total },
+					result: { data: rows, count: rows.length, total: page_.total },
+					count: rows.length,
 				}
 			}
 
@@ -496,6 +576,32 @@ module.exports = class ProgramUsersService {
 		sortOrder = 'asc'
 	) {
 		try {
+			if (useExtensionListSource()) {
+				// userExtension (profile snapshot) LEFT anti-join programUsers: no HTTP call, filters/sort/paging in Mongo
+				const roles = type && type.toLowerCase() !== 'all' ? type.toLowerCase().split(',') : []
+				const page_ = await userExtensionQueries.listUnassignedWithProfile({
+					tenantId: userDetails.userInformation.tenantId,
+					programId,
+					programExternalId,
+					roles,
+					search,
+					meta,
+					sortOrder,
+					skip: (page - 1) * limit,
+					limit,
+				})
+				const users = page_.data.map(
+					(row) => toUserDetails(row.metaInformation, row.userId) || { id: row.userId }
+				)
+				await labelUserDetails(userDetails.userInformation.tenantId, users)
+				return {
+					success: true,
+					status: 200,
+					message: 'Unmapped users retrieved successfully',
+					result: { data: users, count: page_.total, total: page_.total },
+				}
+			}
+
 			// Step 1: Find all programUsers for this program
 			const filterQuery = {}
 			if (programId) {

@@ -48,6 +48,16 @@ module.exports = {
 			default: false,
 		},
 		programRoleMapping: Array,
+		// Snapshot of the user's profile (name, email, phone, gender, dob, status, roles, entityId/entityType (the user's
+		// entity-management entity: Participant / linkageChampion / Supervisor - coaches need it to submit projects and
+		// observations for participants),
+		// province, site, work_provinces, work_sites ...). Source of truth stays in user-service;
+		// kept in sync by profile write-through + the user Kafka consumer. Used for list/search/filter.
+		metaInformation: {
+			type: Object,
+			default: () => ({}),
+		},
+		metaSyncedAt: Date,
 		orgIds: {
 			type: Array,
 			require: true,
@@ -64,5 +74,10 @@ module.exports = {
 			name: { userId: 1, tenantId: 1 },
 			indexType: { unique: true },
 		},
+		{ name: { tenantId: 1, 'metaInformation.roles': 1 } },
+		{ name: { tenantId: 1, 'metaInformation.entityId': 1 } },
+		{ name: { tenantId: 1, 'metaInformation.province': 1 } },
+		{ name: { tenantId: 1, 'metaInformation.work_provinces': 1 } },
+		{ name: { tenantId: 1, 'metaInformation.name_lower': 1 } },
 	],
 }
