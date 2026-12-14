@@ -384,7 +384,9 @@ module.exports = class programUsers {
 
 				// Find the entity and determine which field matches
 				const entity = docData.entities?.find(
-					(e) => e.userId == entityId || e.externalId == entityId || e.entityId == entityId
+					(e) =>
+						e.status !== 'REASSIGNED' &&
+						(e.userId == entityId || e.externalId == entityId || e.entityId == entityId)
 				)
 
 				if (!entity) {
@@ -407,7 +409,12 @@ module.exports = class programUsers {
 				// Build the query with the specific matching field
 				// The positional operator requires the array matching condition to be directly in the query
 				const updateQuery = { ...query }
-				updateQuery[matchField] = entityId.toString()
+				updateQuery.entities = {
+					$elemMatch: {
+						[matchField.replace('entities.', '')]: entityId.toString(),
+						status: { $ne: 'REASSIGNED' },
+					},
+				}
 
 				// Perform the update
 				const result = await database.models.programUsers.findOneAndUpdate(

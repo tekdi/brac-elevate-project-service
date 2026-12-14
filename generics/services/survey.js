@@ -434,6 +434,35 @@ const programsDocument = function (filterQuery, fieldsArray) {
 	})
 }
 
+/**
+ * Hand the observation submissions created for the given entities over to another user (createdBy).
+ * @function
+ * @name reassignObservationCreator
+ * @param {Object} data - { tenantId, entityIds, fromUserId, toUserId, submissionIds? }
+ * @returns {Promise<Object>} { success, data: { matched, modified, submissionIds }, message }
+ */
+const reassignObservationCreator = function (data) {
+	return new Promise((resolve) => {
+		if (!SURVEY_SERVICE_URL) return resolve({ success: false, message: 'SURVEY_SERVICE_URL is not set' })
+		request.post(
+			SURVEY_SERVICE_URL + CONSTANTS.endpoints.REASSIGN_OBSERVATION_CREATOR,
+			{
+				headers: {
+					'content-type': 'application/json',
+					'internal-access-token': process.env.INTERNAL_ACCESS_TOKEN,
+				},
+				json: data,
+			},
+			(err, res) => {
+				if (err) return resolve({ success: false, message: err.message })
+				const body = res?.body
+				if (res.statusCode === 200 && body?.result) return resolve({ success: true, data: body.result })
+				return resolve({ success: false, message: body?.message || `HTTP ${res?.statusCode}` })
+			}
+		)
+	})
+}
+
 module.exports = {
 	listSolutions: listSolutions,
 	updateSolution: updateSolution,
@@ -442,4 +471,5 @@ module.exports = {
 	importTemplateToSolution: importTemplateToSolution,
 	deleteSolutionResource: deleteSolutionResource,
 	programsDocument: programsDocument,
+	reassignObservationCreator: reassignObservationCreator,
 }

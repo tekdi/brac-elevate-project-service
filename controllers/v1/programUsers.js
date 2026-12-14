@@ -65,6 +65,31 @@ module.exports = class ProgramUsers extends Abstract {
 	}
 
 	/**
+	 * Move participants from one Linkage Champion (coach) to another. Internal endpoint, called by the
+	 * brac-utility-service consumer with the internal access token.
+	 * @method
+	 * @name reassign
+	 * @param {Object} req.body - { tenantId, programId|programExternalId, sourceLcId, targetLcId, participantIds[], supervisorId?, requestedBy? }
+	 * @returns {Object} { moved: [], failed: [{participantId, reason}] }
+	 */
+	async reassign(req) {
+		return new Promise(async (resolve, reject) => {
+			try {
+				const result = await programUsersHelper.reassignParticipants(req.body)
+				if (!result.success) {
+					return reject({ status: result.status, message: result.message })
+				}
+				return resolve(result)
+			} catch (error) {
+				return reject({
+					status: error.status || HTTP_STATUS_CODE.internal_server_error.status,
+					message: error.message || 'Internal server error',
+				})
+			}
+		})
+	}
+
+	/**
 	 * Get entities from a program user with pagination and search
 	 * @method
 	 * @name getEntities
