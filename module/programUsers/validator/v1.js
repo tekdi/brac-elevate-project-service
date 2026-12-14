@@ -7,6 +7,17 @@
 
 module.exports = (req) => {
 	let programUsersValidator = {
+		reassign: function () {
+			req.checkBody('tenantId').exists().withMessage('tenantId is required').notEmpty()
+			req.checkBody('sourceLcId').exists().withMessage('sourceLcId is required').notEmpty()
+			req.checkBody('targetLcId').exists().withMessage('targetLcId is required').notEmpty()
+			req.checkBody('participantIds')
+				.custom((value) => Array.isArray(value) && value.length > 0)
+				.withMessage('participantIds must be a non-empty array')
+			req.checkBody('programId')
+				.custom(() => !!(req.body.programId || req.body.programExternalId))
+				.withMessage('Either programId or programExternalId is required')
+		},
 		createOrUpdate: function () {
 			// Either programId or programExternalId is required
 			req.checkBody('programId')

@@ -273,6 +273,19 @@ module.exports = class ProgramUsersService {
 					}
 				}
 
+				// Reassigned entries are history on the former LC: hide them unless a status filter asks for them
+				if (
+					!(
+						typeof status === 'string' &&
+						status
+							.split(',')
+							.map((x) => x.trim())
+							.includes('REASSIGNED')
+					)
+				) {
+					filteredEntities = filteredEntities.filter((entity) => entity.status !== 'REASSIGNED')
+				}
+
 				// Filter by status if provided (supports comma-separated values)
 				if (status) {
 					// Parse comma-separated status values into an array
@@ -755,7 +768,8 @@ module.exports = class ProgramUsersService {
 				graduated: 0,
 				droppedout: 0,
 				not_eligible: 0,
-				total: entities.length,
+				reassigned: 0,
+				total: entities.filter((entity) => entity.status !== 'REASSIGNED').length,
 			}
 
 			entities.forEach((entity) => {
@@ -781,6 +795,9 @@ module.exports = class ProgramUsersService {
 					case 'NOT_ELIGIBLE':
 						statusCounts.not_eligible++
 						break
+					case 'REASSIGNED':
+						statusCounts.reassigned++
+						break
 				}
 			})
 
@@ -796,6 +813,7 @@ module.exports = class ProgramUsersService {
 						'overview.graduated': statusCounts.graduated,
 						'overview.droppedout': statusCounts.droppedout,
 						'overview.not_eligible': statusCounts.not_eligible,
+						'overview.reassigned': statusCounts.reassigned,
 						'overview.lastModified': new Date(),
 					},
 				})

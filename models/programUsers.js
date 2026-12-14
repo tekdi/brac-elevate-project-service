@@ -107,6 +107,9 @@ module.exports = {
 				'COMPLETED',
 				'GRADUATED',
 				'DROPPED_OUT',
+				'NOT_ELIGIBLE',
+				// History marker on the source LC's entity entry after a reassignment
+				'REASSIGNED',
 			],
 			index: true,
 			description: 'Current status of program user',

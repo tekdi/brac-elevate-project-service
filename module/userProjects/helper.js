@@ -1445,10 +1445,10 @@ module.exports = class UserProjectsHelper {
 				// 2. Determine target Program ID and User ID
 				// If Scenario 2 (IDP), we look up the creator's record via referenceFrom
 				let targetProgramId = isSelfCreated ? project.programId.toString() : project.referenceFrom.toString()
-				const targetUserId = project.createdBy.toString()
+				let targetUserId = project.createdBy.toString()
 
 				// 3. Fetch Program User Document
-				const [programUser] = await programUsersQueries.programUsersDocument(
+				let [programUser] = await programUsersQueries.programUsersDocument(
 					{
 						userId: targetUserId,
 						programId: targetProgramId,
@@ -1460,7 +1460,34 @@ module.exports = class UserProjectsHelper {
 					return { success: true, message: 'No program user mapping found' }
 				}
 
-				const entity = programUser.entities.find((e) => e.entityId === project.entityId)
+				let entity = programUser.entities.find(
+					(e) => e.entityId === project.entityId && e.status !== 'REASSIGNED'
+				)
+				if (!entity) {
+					// The participant may have been reassigned: follow them to their current LC
+					const former = programUser.entities.find((e) => e.entityId === project.entityId)
+					if (former?.status === 'REASSIGNED') {
+						const [participantDoc] = await programUsersQueries.programUsersDocument(
+							{ userId: former.userId, programId: targetProgramId },
+							['hierarchy']
+						)
+						const currentLcId = participantDoc?.hierarchy?.find((h) => h.level === 0)?.id
+						if (currentLcId && String(currentLcId) !== targetUserId) {
+							const [currentLc] = await programUsersQueries.programUsersDocument(
+								{ userId: String(currentLcId), programId: targetProgramId },
+								['_id', 'entities']
+							)
+							const current = currentLc?.entities?.find(
+								(e) => e.entityId === project.entityId && e.status !== 'REASSIGNED'
+							)
+							if (current) {
+								targetUserId = String(currentLcId)
+								programUser = currentLc
+								entity = current
+							}
+						}
+					}
+				}
 				if (!entity) {
 					return { success: true, message: 'Entity not found in program' }
 				}

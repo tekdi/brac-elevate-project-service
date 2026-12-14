@@ -12,8 +12,11 @@ const programQueries = require(DB_QUERY_BASE_PATH + '/programs')
 const userService = require(SERVICES_BASE_PATH + '/users')
 const entityManagementService = require(SERVICES_BASE_PATH + '/entity-management')
 const userExtensionHelper = require(MODULES_BASE_PATH + '/userExtension/helper')
+const surveyService = require(SERVICES_BASE_PATH + '/survey')
+const { toUserDetails } = require(MODULES_BASE_PATH + '/userExtension/profileSnapshot')
 const userExtensionQueries = require(DB_QUERY_BASE_PATH + '/userExtension')
 const changeRequestsHelper = require(MODULES_BASE_PATH + '/changeRequests/helper')
+const kafkaProducersHelper = require(GENERICS_FILES_PATH + '/kafka/producers')
 
 /**
  * ProgramUsersHelper
@@ -492,6 +495,353 @@ module.exports = class ProgramUsersHelper {
 	}
 
 	/**
+	 * userProfile stored on projects owned by a Linkage Champion, built for the target LC. The person-specific part
+	 * comes from the user service; the generic filler keys are kept from the previous profile.
+	 */
+	static _buildLcProfile(user, previousProfile = {}) {
+		const keep = [
+			'permissions',
+			'block',
+			'state',
+			'school',
+			'cluster',
+			'district',
+			'professional_role',
+			'professional_subroles',
+		]
+		const base = {}
+		keep.forEach((k) => previousProfile && previousProfile[k] !== undefined && (base[k] = previousProfile[k]))
+		const { meta, user_organizations, password, ...rest } = user || {}
+		const organizations = (user_organizations || []).map((o) => ({
+			code: o.organization_code || o.code,
+			name: o.organization_name || o.name,
+			roles: (o.roles || []).map((r) => r.role || r),
+		}))
+		return {
+			...base,
+			...rest,
+			id: String(user.id),
+			organizations: organizations.length ? organizations : previousProfile?.organizations || [],
+		}
+	}
+
+	/**
+	 * Move a participant's projects to the target Linkage Champion (before the participant itself is moved).
+	 *  - onboarding project (userId = source LC, entityId = participant's entity): userId, createdBy (when it was the
+	 *    source LC), userProfile and acl.users move to the target LC
+	 *  - IDP project (userId = participant, acl.users has the source LC): only acl.users changes
+	 * Returns the previous values so the change can be undone.
+	 */
+	static async _moveProjects({ tenantId, entityId, participantId, sourceLcId, targetLcId, targetUser }) {
+		const Projects = database.models.projects
+		const fields = { userId: 1, createdBy: 1, userProfile: 1, 'acl.users': 1 }
+		const swap = (users = []) => [...new Set(users.map((u) => (String(u) === sourceLcId ? targetLcId : String(u))))]
+		const onboarding = await Projects.find({ tenantId, entityId, userId: sourceLcId }, fields).lean()
+		const idp = await Projects.find(
+			{ tenantId, entityId, userId: participantId, 'acl.users': sourceLcId },
+			fields
+		).lean()
+
+		const backups = []
+		try {
+			for (const project of onboarding) {
+				backups.push(project)
+				const set = {
+					userId: targetLcId,
+					userProfile: this._buildLcProfile(targetUser, project.userProfile),
+					'acl.users': swap(project.acl?.users),
+					updatedAt: new Date(),
+				}
+				if (String(project.createdBy) === sourceLcId) set.createdBy = targetLcId
+				await Projects.updateOne({ _id: project._id }, { $set: set })
+			}
+			for (const project of idp) {
+				backups.push(project)
+				await Projects.updateOne(
+					{ _id: project._id },
+					{ $set: { 'acl.users': swap(project.acl?.users), updatedAt: new Date() } }
+				)
+			}
+		} catch (error) {
+			await this._revertProjects(backups)
+			throw error
+		}
+		return backups
+	}
+
+	static async _revertProjects(backups = []) {
+		for (const project of backups) {
+			try {
+				const set = {
+					userId: project.userId,
+					createdBy: project.createdBy,
+					'acl.users': project.acl?.users || [],
+				}
+				if (project.userProfile !== undefined) set.userProfile = project.userProfile
+				await database.models.projects.updateOne({ _id: project._id }, { $set: set })
+			} catch (e) {
+				console.error('reassign: could not restore project', String(project._id), e.message)
+			}
+		}
+	}
+
+	/**
+	 * Reassign participants from one Linkage Champion (coach) to another.
+	 *  - the participant's entity entry is pushed to the target LC (status and progress preserved)
+	 *  - the source LC's entry is kept as history with status REASSIGNED
+	 *  - the participant's own document gets a new hierarchy [target LC, ...target LC's chain]
+	 *  - overview counters of both LC documents are recomputed
+	 * Each participant succeeds or fails on its own; a failed one is rolled back.
+	 * @method
+	 * @name reassignParticipants
+	 * @param {Object} bodyData - { tenantId, programId, programExternalId, sourceLcId, targetLcId, participantIds, supervisorId }
+	 * @returns {Object} { success, status, message, result: { moved, failed } }
+	 */
+	static async reassignParticipants(bodyData) {
+		const fail = (status, message) => ({ success: false, status, message })
+		try {
+			const { tenantId, programId, programExternalId, supervisorId } = bodyData
+			const sourceLcId = String(bodyData.sourceLcId)
+			const targetLcId = String(bodyData.targetLcId)
+			const participantIds = [...new Set((bodyData.participantIds || []).map(String))]
+			const Model = database.models.programUsers
+
+			if (sourceLcId === targetLcId) {
+				return fail(HTTP_STATUS_CODE.bad_request.status, 'Source and target Linkage Champion must differ')
+			}
+
+			const program = await this.checkProgramExists(tenantId, programId, programExternalId)
+			if (!program) return fail(HTTP_STATUS_CODE.not_found.status, 'Program not found')
+			const resolvedProgramId = programId || program._id.toString()
+			const docQuery = (userId) => ({ userId: String(userId), tenantId, programId: resolvedProgramId })
+			const findDoc = (userId) => Model.findOne(docQuery(userId)).lean()
+
+			const sourceDoc = await findDoc(sourceLcId)
+			if (!sourceDoc) {
+				return fail(HTTP_STATUS_CODE.not_found.status, 'Source Linkage Champion not found in the programme')
+			}
+
+			// The target must be a Linkage Champion (org_admin): use the userExtension snapshot, else the user service
+			let targetIsLc = false
+			const ext = await userExtensionQueries.findOne({ userId: targetLcId, tenantId }, ['metaInformation.roles'])
+			const extRoles = ext?.metaInformation?.roles
+			if (Array.isArray(extRoles) && extRoles.length) {
+				targetIsLc = extRoles.includes('org_admin')
+			} else {
+				const res = await userService.accountSearch([targetLcId], tenantId, 'all', [], null, 1, 1)
+				const users = res?.data?.data || []
+				targetIsLc = users.some((u) =>
+					(u.user_organizations || []).some((o) =>
+						(o.roles || []).some((r) => (r.role?.title || r.title) === 'org_admin')
+					)
+				)
+			}
+			if (!targetIsLc) {
+				return fail(HTTP_STATUS_CODE.not_found.status, 'Target is not a Linkage Champion of the tenant')
+			}
+
+			// Profile of the target LC (stored on the projects that move to it)
+			const targetRes = await userService.accountSearch([targetLcId], tenantId, 'all', [], null, 1, 1)
+			let targetUser = (targetRes?.data?.data || []).find((u) => String(u.id) === targetLcId)
+			if (!targetUser) {
+				const snap = await userExtensionQueries.findOne({ userId: targetLcId, tenantId }, ['metaInformation'])
+				if (snap?.metaInformation) targetUser = toUserDetails(snap.metaInformation, targetLcId)
+			}
+			if (!targetUser) return fail(HTTP_STATUS_CODE.not_found.status, 'Target Linkage Champion profile not found')
+
+			// A target LC without a document yet gets an empty one that inherits the source LC's chain
+			let targetDoc = await findDoc(targetLcId)
+			if (!targetDoc) {
+				await Model.updateOne(
+					docQuery(targetLcId),
+					{
+						$setOnInsert: {
+							entities: [],
+							overview: { assigned: 0 },
+							status: 'ACTIVE',
+							hierarchy: sourceDoc.hierarchy || [],
+							orgId: sourceDoc.orgId,
+							programExternalId: sourceDoc.programExternalId,
+							createdAt: new Date(),
+						},
+					},
+					{ upsert: true }
+				)
+				targetDoc = await findDoc(targetLcId)
+			}
+
+			// Supervisor callers may only move between LCs mapped to them
+			if (supervisorId) {
+				const lvl0 = (doc) => (doc.hierarchy || []).find((h) => h.level === 0)?.id
+				if (
+					String(lvl0(sourceDoc)) !== String(supervisorId) ||
+					String(lvl0(targetDoc)) !== String(supervisorId)
+				) {
+					return fail(
+						HTTP_STATUS_CODE.forbidden.status,
+						'Both Linkage Champions must be mapped to the supervisor'
+					)
+				}
+			}
+
+			const newHierarchy = [
+				{ level: 0, id: targetLcId },
+				...(targetDoc.hierarchy || []).map((h) => ({ ...h, level: h.level + 1 })),
+			]
+			const moved = []
+			const failed = []
+			// mongoose 5 reports nModified, newer versions modifiedCount
+			const changed = (r) => (r?.modifiedCount ?? r?.nModified ?? 0) > 0
+
+			for (const participantId of participantIds) {
+				let entity = null
+				let oldHierarchy = null
+				let pushedToTarget = false
+				let revivedOnTarget = false
+				let projectBackup = null
+				let submissionIds = []
+				try {
+					const participantDoc = await findDoc(participantId)
+					const current = await Model.findOne(
+						{
+							...docQuery(sourceLcId),
+							entities: { $elemMatch: { userId: participantId, status: { $ne: 'REASSIGNED' } } },
+						},
+						{ 'entities.$': 1 }
+					).lean()
+					entity = current?.entities?.[0]
+					if (!participantDoc || !entity) {
+						failed.push({
+							participantId,
+							reason: 'Participant is not assigned to the source Linkage Champion',
+						})
+						continue
+					}
+					const alreadyInTarget = await Model.exists({
+						...docQuery(targetLcId),
+						entities: { $elemMatch: { userId: participantId, status: { $ne: 'REASSIGNED' } } },
+					})
+					if (alreadyInTarget) {
+						failed.push({
+							participantId,
+							reason: 'Participant is already assigned to the target Linkage Champion',
+						})
+						continue
+					}
+					oldHierarchy = participantDoc.hierarchy || []
+
+					if (!entity.entityId) throw new Error('Participant has no entityId')
+
+					// 0. projects and observation submissions first, so nothing is left with the former LC
+					projectBackup = await this._moveProjects({
+						tenantId,
+						entityId: String(entity.entityId),
+						participantId,
+						sourceLcId,
+						targetLcId,
+						targetUser,
+					})
+					const observations = await surveyService.reassignObservationCreator({
+						tenantId,
+						entityIds: [String(entity.entityId)],
+						fromUserId: sourceLcId,
+						toUserId: targetLcId,
+					})
+					if (!observations.success) {
+						throw new Error(`Could not update observation submissions: ${observations.message}`)
+					}
+					submissionIds = observations.data?.submissionIds || []
+
+					// 1. target: push the entry; when an old REASSIGNED entry exists (participant came back) overwrite it
+					const pushed = await Model.updateOne(
+						{ ...docQuery(targetLcId), 'entities.userId': { $ne: participantId } },
+						{ $push: { entities: entity }, $set: { updatedAt: new Date() } }
+					)
+					if (changed(pushed)) {
+						pushedToTarget = true
+					} else {
+						const revived = await Model.updateOne(
+							docQuery(targetLcId),
+							{ $set: { 'entities.$[e]': entity, updatedAt: new Date() } },
+							{ arrayFilters: [{ 'e.userId': participantId, 'e.status': 'REASSIGNED' }] }
+						)
+						if (!changed(revived))
+							throw new Error('Could not add participant to the target Linkage Champion')
+						revivedOnTarget = true
+					}
+
+					// 2. source: keep the entry as history
+					await Model.updateOne(
+						docQuery(sourceLcId),
+						{ $set: { 'entities.$[e].status': 'REASSIGNED', updatedAt: new Date() } },
+						{ arrayFilters: [{ 'e.userId': participantId, 'e.status': { $ne: 'REASSIGNED' } }] }
+					)
+
+					// 3. participant's own document
+					await Model.updateOne(docQuery(participantId), {
+						$set: { hierarchy: newHierarchy, updatedAt: new Date() },
+					})
+					moved.push(participantId)
+				} catch (err) {
+					// compensating rollback for this participant only
+					try {
+						if (entity) {
+							await Model.updateOne(
+								docQuery(sourceLcId),
+								{ $set: { 'entities.$[e].status': entity.status } },
+								{ arrayFilters: [{ 'e.userId': participantId, 'e.status': 'REASSIGNED' }] }
+							)
+							if (pushedToTarget) {
+								await Model.updateOne(docQuery(targetLcId), {
+									$pull: { entities: { userId: participantId } },
+								})
+							} else if (revivedOnTarget) {
+								await Model.updateOne(
+									docQuery(targetLcId),
+									{ $set: { 'entities.$[e].status': 'REASSIGNED' } },
+									{ arrayFilters: [{ 'e.userId': participantId }] }
+								)
+							}
+						}
+						if (oldHierarchy)
+							await Model.updateOne(docQuery(participantId), { $set: { hierarchy: oldHierarchy } })
+						if (projectBackup) await this._revertProjects(projectBackup)
+						if (submissionIds.length) {
+							await surveyService.reassignObservationCreator({
+								tenantId,
+								entityIds: [String(entity.entityId)],
+								fromUserId: targetLcId,
+								toUserId: sourceLcId,
+								submissionIds,
+							})
+						}
+					} catch (rollbackError) {
+						console.error('reassignParticipants rollback failed:', participantId, rollbackError.message)
+					}
+					failed.push({ participantId, reason: err.message || 'Reassignment failed' })
+				}
+			}
+
+			if (moved.length) {
+				for (const lcId of [sourceLcId, targetLcId]) {
+					const doc = await findDoc(lcId)
+					if (doc) await programUsersService._updateOverviewAsync(doc._id)
+				}
+			}
+
+			return {
+				success: true,
+				status: HTTP_STATUS_CODE.ok.status,
+				message: failed.length ? 'Participants reassigned partially' : 'Participants reassigned successfully',
+				result: { moved, failed },
+			}
+		} catch (error) {
+			console.error('reassignParticipants error:', error)
+			return fail(HTTP_STATUS_CODE.internal_server_error.status, error.message || 'Internal server error')
+		}
+	}
+
+	/**
 	 * Assign users with role-based hierarchy
 	 * Handles creation of programUsers entries based on role hierarchy
 	 * @method
@@ -500,6 +850,35 @@ module.exports = class ProgramUsersHelper {
 	 * @param {Object} userDetails - logged in user details
 	 * @returns {Object} result with status and data
 	 */
+	/**
+	 * Notify the manager about NEW assignments. A supervisor (tenant_admin) receiving coaches gets
+	 * COACH_ASSIGNED_TO_SUPERVISOR; a coach (org_admin / Linkage Champion) receiving participants gets
+	 * PARTICIPANTS_ASSIGNED. Other manager roles are not notified.
+	 */
+	static async notifyAssignment({ tenantId, orgId, manager, newlyAssigned }) {
+		if (!manager || !newlyAssigned.length) return
+		const roles = (manager.user_organizations?.[0]?.roles || []).map((r) => r.role.title)
+		const base = { tenantCode: tenantId, orgCode: orgId, userIds: [manager.id] }
+		if (roles.includes('tenant_admin')) {
+			// One message per coach: the template names a single coach
+			for (const coach of newlyAssigned) {
+				await kafkaProducersHelper.pushNotificationRequest({
+					...base,
+					context: 'SUPERVISOR_NOTIFICATION',
+					key: 'COACH_ASSIGNED_TO_SUPERVISOR',
+					replacements: { coachName: coach.name },
+				})
+			}
+		} else if (roles.includes('org_admin')) {
+			await kafkaProducersHelper.pushNotificationRequest({
+				...base,
+				context: 'COACH_NOTIFICATION',
+				key: 'PARTICIPANTS_ASSIGNED',
+				replacements: { count: newlyAssigned.length },
+			})
+		}
+	}
+
 	static async assignUsers(bodyData, userDetails) {
 		try {
 			const {
@@ -654,6 +1033,13 @@ module.exports = class ProgramUsersHelper {
 				throw new Error('Failed to fetch entity information for  users')
 			}
 
+			// Who was already assigned to this manager, so only NEW assignments are notified
+			const previouslyAssigned = new Set(
+				(await programUsersService.getMyEntities(managerUserId, resolvedProgramId, tenantId)).map((d) =>
+					String(d.userId)
+				)
+			)
+
 			// Update manager's programUsers entry with assigned users as entities
 			const managerPayload = {
 				userId: managerUserId,
@@ -711,6 +1097,14 @@ module.exports = class ProgramUsersHelper {
 					}
 				}
 			}
+
+			// Fire-and-forget: a notification problem must never fail the assignment
+			this.notifyAssignment({
+				tenantId,
+				orgId,
+				manager: usersData.find((u) => String(u.id) === String(managerUserId)),
+				newlyAssigned: assignedUsersWithEntities.filter((u) => !previouslyAssigned.has(String(u.userId))),
+			}).catch((err) => console.error('assignUsers notification failed:', err.message))
 
 			return {
 				success: true,

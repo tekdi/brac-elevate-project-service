@@ -69,6 +69,7 @@ module.exports = async function (req, res, next, token = '') {
 	}
 
 	let internalAccessApiPaths = [
+		'/programUsers/reassign',
 		'/templates/bulkCreate',
 		'/templates/update',
 		'/projectAttributes/update',
