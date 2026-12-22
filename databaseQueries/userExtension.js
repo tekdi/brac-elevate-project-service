@@ -198,7 +198,7 @@ module.exports = class UserExtension {
 	 * @param {String} [params.programExternalId]
 	 * @param {Array<String>} [params.roles] - role titles to include; empty = any role
 	 * @param {String} [params.search]
-	 * @param {Object} [params.meta] - profile filters; `province` / `site` also match a staff member's work_* arrays
+	 * @param {Object} [params.meta] - profile filters, each key matched as metaInformation.<key>
 	 * @returns {Promise<{data: Array, total: Number}>}
 	 */
 	static listUnassignedWithProfile({
@@ -228,11 +228,8 @@ module.exports = class UserExtension {
 					const value = meta[key]
 					if (value === undefined || value === null || value === '') return
 					const values = (Array.isArray(value) ? value : [value]).map(String)
-					const clauses = [{ [`metaInformation.${key}`]: { $in: values } }]
-					if (key === 'province' || key === 'site') {
-						clauses.push({ [`metaInformation.work_${key}s`]: { $in: values } })
-					}
-					and.push({ $or: clauses })
+					// Generic: any custom field is matched as metaInformation.<key> (arrays match if any element is in values)
+					and.push({ [`metaInformation.${key}`]: { $in: values } })
 				})
 				if (and.length > 0) match.$and = and
 
