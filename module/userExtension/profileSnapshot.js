@@ -176,13 +176,6 @@ function toUserDetails(snapshot, userId) {
 	return {
 		...info,
 		id: userId !== undefined && userId !== null ? userId : info.id,
-		meta: info,
-		user_organizations: [
-			{
-				organization_code: info.organizationCode,
-				roles: roles.map((title) => ({ role: { title, label: title } })),
-			},
-		],
 	}
 }
 

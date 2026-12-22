@@ -500,7 +500,7 @@ module.exports = class programUsers {
 	 * @param {String} [params.managerId] - id found in the assigned user's hierarchy (omit for every user of the program)
 	 * @param {Array} [params.userIds] - restrict to these user ids (numbers are fine, matched as strings)
 	 * @param {Boolean} [params.fullDoc] - return the whole programUsers doc (minus entities[]) instead of the list subset
-	 * @param {Number} [params.level] - hierarchy level the manager must sit at (0 = direct manager)
+	 * @param {Number|Array<Number>} [params.level] - hierarchy level(s) the manager must sit at (0 = direct manager)
 	 * @param {String|Array} [params.status] - comma separated or array
 	 * @param {String} [params.search] - matched against name/username (case-insensitive)
 	 * @param {Object} [params.meta] - profile filters e.g. { province: id, site: id|[ids] }
@@ -529,7 +529,8 @@ module.exports = class programUsers {
 				else if (programExternalId) match.programExternalId = programExternalId
 				if (managerId !== undefined && managerId !== null) {
 					const elem = { id: String(managerId) }
-					if (level !== undefined && level !== null) elem.level = level
+					if (level !== undefined && level !== null)
+						elem.level = Array.isArray(level) ? { $in: level } : level
 					match.hierarchy = { $elemMatch: elem }
 				}
 				if (Array.isArray(userIds) && userIds.length > 0) match.userId = { $in: userIds.map(String) }
@@ -618,7 +619,14 @@ module.exports = class programUsers {
 								{
 									$project: fullDoc
 										? { entities: 0, _sortName: 0, _sortNameMissing: 0 }
-										: { userId: 1, status: 1, hierarchy: 1, metaInformation: 1, profile: 1 },
+										: {
+												userId: 1,
+												status: 1,
+												hierarchy: 1,
+												overview: 1,
+												metaInformation: 1,
+												profile: 1,
+										  },
 								},
 							],
 							total: [{ $count: 'count' }],
@@ -627,6 +635,121 @@ module.exports = class programUsers {
 				)
 
 				const [res] = await database.models.programUsers.aggregate(pipeline)
+				return resolve({ data: res?.data || [], total: res?.total?.[0]?.count || 0 })
+			} catch (error) {
+				return reject(error)
+			}
+		})
+	}
+
+	/**
+	 * Users of a program with NO manager yet, with their userExtension profile.
+	 * Source: userExtension (a document exists as soon as the user is created), LEFT-joined to the program's
+	 * programUsers document (which only exists once the user is assigned / has assignees). A user is unassigned
+	 * when that document is missing or its hierarchy is empty. Roles / search / meta are applied on the profile,
+	 * so filtering, sorting and paging all happen in Mongo.
+	 * @method
+	 * @name listUnassignedWithProfile
+	 * @param {Object} params
+	 * @param {String} params.tenantId
+	 * @param {String} [params.programId]
+	 * @param {String} [params.programExternalId]
+	 * @param {Array<String>} [params.roles] - role titles of the profile to include; empty = any role
+	 * @param {String} [params.search] - matched against name/username (case-insensitive)
+	 * @param {Object} [params.meta] - profile filters, each key matched as metaInformation.<key>
+	 * @returns {Promise<{data: Array, total: Number}>} rows: { userId, profile, status, hierarchy }
+	 */
+	static listUnassignedWithProfile({
+		tenantId,
+		programId,
+		programExternalId,
+		roles = [],
+		search = '',
+		meta = {},
+		sortOrder = 'asc',
+		skip = 0,
+		limit = 20,
+	}) {
+		return new Promise(async (resolve, reject) => {
+			try {
+				const match = { tenantId, 'metaInformation.status': { $ne: 'INACTIVE' } }
+				if (roles.length > 0) match['metaInformation.roles'] = { $in: roles }
+				const and = []
+				if (search && String(search).trim()) {
+					const rx = new RegExp(
+						String(search)
+							.trim()
+							.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+						'i'
+					)
+					and.push({ $or: [{ 'metaInformation.name_lower': rx }, { 'metaInformation.username': rx }] })
+				}
+				Object.keys(meta || {}).forEach((key) => {
+					const value = meta[key]
+					if (value === undefined || value === null || value === '') return
+					and.push({
+						[`metaInformation.${key}`]: { $in: (Array.isArray(value) ? value : [value]).map(String) },
+					})
+				})
+				if (and.length > 0) match.$and = and
+
+				const programMatch = {}
+				if (programId) programMatch.programId = String(programId)
+				else if (programExternalId) programMatch.programExternalId = programExternalId
+
+				const pipeline = [
+					{ $match: match },
+					{
+						$lookup: {
+							from: database.models.programUsers.collection.name,
+							let: { uid: '$userId' },
+							pipeline: [
+								{ $match: { ...programMatch, tenantId, $expr: { $eq: ['$userId', '$$uid'] } } },
+								{ $project: { _id: 0, status: 1, hierarchy: 1 } },
+								{ $limit: 1 },
+							],
+							as: 'mapped',
+						},
+					},
+					{ $addFields: { mapped: { $arrayElemAt: ['$mapped', 0] } } },
+					// unassigned: no programUsers doc for the program, or one with an empty hierarchy
+					{
+						$match: {
+							$expr: {
+								$or: [
+									{ $eq: [{ $type: '$mapped' }, 'missing'] },
+									{ $eq: [{ $size: { $ifNull: ['$mapped.hierarchy', []] } }, 0] },
+								],
+							},
+						},
+					},
+					{
+						$sort: {
+							'metaInformation.name_lower': String(sortOrder).toLowerCase() === 'desc' ? -1 : 1,
+							_id: 1,
+						},
+					},
+					{
+						$facet: {
+							data: [
+								{ $skip: skip },
+								{ $limit: limit },
+								{
+									$project: {
+										_id: 0,
+										userId: 1,
+										profile: '$metaInformation',
+										status: '$mapped.status',
+										hierarchy: { $ifNull: ['$mapped.hierarchy', []] },
+									},
+								},
+							],
+							total: [{ $count: 'count' }],
+						},
+					},
+				]
+
+				const [res] = await database.models.userExtension.aggregate(pipeline)
 				return resolve({ data: res?.data || [], total: res?.total?.[0]?.count || 0 })
 			} catch (error) {
 				return reject(error)

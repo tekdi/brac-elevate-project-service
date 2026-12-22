@@ -13,7 +13,7 @@ module.exports = {
 	VERIFY_TOKEN: '/v1/token/verify', // Call to sunbird service
 	SOLUTION_EXTERNAL_IDS_TO_INTERNAL_IDS: '/v1/solutions/externalIdsToInternalIds',
 	LIST_SOLUTIONS: '/v1/solutions/list',
-	REASSIGN_OBSERVATION_CREATOR: '/v1/observationSubmissions/reassignCreator',
+	REASSIGN_OBSERVATION_CREATOR: '/v1/observations/reassignCreator',
 	LIST_USER_ROLES: '/v1/user-roles/list',
 	LIST_ENTITY_TYPES: '/v1/entity-types/list',
 	CREATE_PROGRAM_AND_SOLUTION: '/v1/users/createProgramAndSolution',

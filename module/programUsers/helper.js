@@ -601,6 +601,7 @@ module.exports = class ProgramUsersHelper {
 		const fail = (status, message) => ({ success: false, status, message })
 		try {
 			const { tenantId, programId, programExternalId, supervisorId } = bodyData
+			const batchId = bodyData.batchId || `adhoc-${Date.now()}`
 			const sourceLcId = String(bodyData.sourceLcId)
 			const targetLcId = String(bodyData.targetLcId)
 			const participantIds = [...new Set((bodyData.participantIds || []).map(String))]
@@ -623,31 +624,19 @@ module.exports = class ProgramUsersHelper {
 
 			// The target must be a Linkage Champion (org_admin): use the userExtension snapshot, else the user service
 			let targetIsLc = false
-			const ext = await userExtensionQueries.findOne({ userId: targetLcId, tenantId }, ['metaInformation.roles'])
+			let targetUser = null
+			const ext = await userExtensionQueries.findOne({ userId: targetLcId, tenantId }, ['metaInformation'])
+			if (!ext) return fail(HTTP_STATUS_CODE.not_found.status, 'Target Linkage Champion profile not found')
+
+			if (ext?.metaInformation) targetUser = toUserDetails(ext.metaInformation, targetLcId)
+
 			const extRoles = ext?.metaInformation?.roles
 			if (Array.isArray(extRoles) && extRoles.length) {
 				targetIsLc = extRoles.includes('org_admin')
-			} else {
-				const res = await userService.accountSearch([targetLcId], tenantId, 'all', [], null, 1, 1)
-				const users = res?.data?.data || []
-				targetIsLc = users.some((u) =>
-					(u.user_organizations || []).some((o) =>
-						(o.roles || []).some((r) => (r.role?.title || r.title) === 'org_admin')
-					)
-				)
 			}
 			if (!targetIsLc) {
 				return fail(HTTP_STATUS_CODE.not_found.status, 'Target is not a Linkage Champion of the tenant')
 			}
-
-			// Profile of the target LC (stored on the projects that move to it)
-			const targetRes = await userService.accountSearch([targetLcId], tenantId, 'all', [], null, 1, 1)
-			let targetUser = (targetRes?.data?.data || []).find((u) => String(u.id) === targetLcId)
-			if (!targetUser) {
-				const snap = await userExtensionQueries.findOne({ userId: targetLcId, tenantId }, ['metaInformation'])
-				if (snap?.metaInformation) targetUser = toUserDetails(snap.metaInformation, targetLcId)
-			}
-			if (!targetUser) return fail(HTTP_STATUS_CODE.not_found.status, 'Target Linkage Champion profile not found')
 
 			// A target LC without a document yet gets an empty one that inherits the source LC's chain
 			let targetDoc = await findDoc(targetLcId)
@@ -699,7 +688,8 @@ module.exports = class ProgramUsersHelper {
 				let pushedToTarget = false
 				let revivedOnTarget = false
 				let projectBackup = null
-				let submissionIds = []
+				let observationBackupIds = []
+				const backupExternalId = `${batchId}-${sourceLcId}-${targetLcId}-${participantId}`
 				try {
 					const participantDoc = await findDoc(participantId)
 					const current = await Model.findOne(
@@ -732,7 +722,21 @@ module.exports = class ProgramUsersHelper {
 
 					if (!entity.entityId) throw new Error('Participant has no entityId')
 
-					// 0. projects and observation submissions first, so nothing is left with the former LC
+					// 0a. observations and submissions first: if this fails nothing else has moved yet, so no project rollback
+					const observations = await surveyService.reassignObservationCreator({
+						tenantId,
+						entityIds: [String(entity.entityId)],
+						entityType: 'participant',
+						externalId: backupExternalId,
+						fromUserId: sourceLcId,
+						toUserId: targetLcId,
+					})
+					if (!observations.success) {
+						throw new Error(`Could not update observation submissions: ${observations.message}`)
+					}
+					observationBackupIds = observations.data?.backupIds || []
+
+					// 0b. projects (reverts itself on failure; the catch below then hands the submissions back)
 					projectBackup = await this._moveProjects({
 						tenantId,
 						entityId: String(entity.entityId),
@@ -741,16 +745,6 @@ module.exports = class ProgramUsersHelper {
 						targetLcId,
 						targetUser,
 					})
-					const observations = await surveyService.reassignObservationCreator({
-						tenantId,
-						entityIds: [String(entity.entityId)],
-						fromUserId: sourceLcId,
-						toUserId: targetLcId,
-					})
-					if (!observations.success) {
-						throw new Error(`Could not update observation submissions: ${observations.message}`)
-					}
-					submissionIds = observations.data?.submissionIds || []
 
 					// 1. target: push the entry; when an old REASSIGNED entry exists (participant came back) overwrite it
 					const pushed = await Model.updateOne(
@@ -781,6 +775,19 @@ module.exports = class ProgramUsersHelper {
 					await Model.updateOne(docQuery(participantId), {
 						$set: { hierarchy: newHierarchy, updatedAt: new Date() },
 					})
+					// everything succeeded: the saved originals are no longer needed (a leftover one is harmless, see samiksha)
+					if (observationBackupIds.length) {
+						const committed = await surveyService.reassignObservationCreator({
+							tenantId,
+							commit: observationBackupIds,
+						})
+						if (!committed.success)
+							console.error(
+								'reassign: could not drop observation backup',
+								backupExternalId,
+								committed.message
+							)
+					}
 					moved.push(participantId)
 				} catch (err) {
 					// compensating rollback for this participant only
@@ -806,15 +813,12 @@ module.exports = class ProgramUsersHelper {
 						if (oldHierarchy)
 							await Model.updateOne(docQuery(participantId), { $set: { hierarchy: oldHierarchy } })
 						if (projectBackup) await this._revertProjects(projectBackup)
-						if (submissionIds.length) {
-							await surveyService.reassignObservationCreator({
-								tenantId,
-								entityIds: [String(entity.entityId)],
-								fromUserId: targetLcId,
-								toUserId: sourceLcId,
-								submissionIds,
-							})
-						}
+						// also covers a failed observation call: samiksha restored itself, a leftover backup is restored here
+						const restored = await surveyService.reassignObservationCreator({
+							tenantId,
+							restore: [backupExternalId],
+						})
+						if (!restored.success) throw new Error(`observation restore failed: ${restored.message}`)
 					} catch (rollbackError) {
 						console.error('reassignParticipants rollback failed:', participantId, rollbackError.message)
 					}

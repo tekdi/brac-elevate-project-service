@@ -134,6 +134,48 @@ module.exports = class ProgramUsersService {
 	}
 
 	/**
+	 * Details of ONE entity (participant / coach) of a program: its programUsers record joined with the
+	 * userExtension profile. Access: admin, the entity itself, or a user in the entity's hierarchy (level 0 or 1).
+	 * @method
+	 * @name entityDetails
+	 * @param {String} programId - program ID (optional)
+	 * @param {String} programExternalId - program external ID (optional)
+	 * @param {String} entityId - userId of the entity
+	 * @param {Object} userDetails - logged-in user details
+	 * @returns {Object} { status, message, result } - result = { name, userId, entityId, status, hierarchy, overview, userDetails, ...programUsers.metaInformation }
+	 */
+	static async entityDetails(programId, programExternalId, entityId, userDetails) {
+		const tenantId = userDetails.userInformation.tenantId
+		const userId = String(userDetails.userInformation.userId)
+		const entityDocData = await this.findByUserAndProgram(entityId, programId, programExternalId, tenantId)
+		if (!entityDocData) {
+			return { status: 404, message: 'Program user not found for given entity id', data: [] }
+		}
+
+		const isAdmin = (userDetails.userInformation.roles || []).includes('admin')
+		const hierarchy = entityDocData.hierarchy || []
+		const isManager = hierarchy.some((h) => h.level <= 1 && String(h.id) === userId)
+		if (!isAdmin && userId !== String(entityId) && !isManager) {
+			return { status: 403, message: 'You are not authorized to access this entity' }
+		}
+
+		const ext = await userExtensionQueries.findOne({ userId: String(entityId), tenantId }, ['metaInformation'])
+		const userProfile = toUserDetails(ext && ext.metaInformation, entityId) || { id: entityId }
+		await labelUserDetails(tenantId, [userProfile])
+		const details = {
+			...(entityDocData.metaInformation || {}), // programUsers.metaInformation (keys below take precedence)
+			name: userProfile.name || (entityDocData.metaInformation || {}).name, // userExtension, else program record
+			userId: String(entityId), // userExtension.userId (same key the programUsers document is joined on)
+			entityId: userProfile.entityId || (entityDocData.metaInformation || {}).entityId, // userExtension, else program record
+			status: entityDocData.status, // programUsers.status
+			hierarchy,
+			overview: entityDocData.overview || {}, // programUsers.overview (e.g. counts by status)
+			userDetails: userProfile, // userExtension.metaInformation (decrypted, labelled)
+		}
+		return { status: 200, message: 'Entity details retrieved successfully', result: details }
+	}
+
+	/**
 	 * Get program user entities with pagination
 	 * @method
 	 * @name getEntitiesWithPagination
@@ -149,6 +191,7 @@ module.exports = class ProgramUsersService {
 	 * @param {Object} meta - meta information for filtering
 	 * @param {String} sortBy - field to sort by
 	 * @param {String} sortOrder - sort order (asc/desc)
+	 * @param {Array<Number>} levels - hierarchy levels the manager must sit at (default [0, 1])
 	 * @returns {Object} entities with pagination info
 	 */
 	static async getEntitiesWithPagination(
@@ -159,64 +202,32 @@ module.exports = class ProgramUsersService {
 		limit = 20,
 		status,
 		searchQuery = '',
-		entityId,
 		userDetails,
 		meta = {},
 		sortBy = 'name',
-		sortOrder = 'asc'
+		sortOrder = 'asc',
+		levels = [0, 1]
 	) {
 		try {
 			const skip = (page - 1) * limit
-			let immediateCoachId
-			if (entityId) {
-				let checkEntityHierarchy = true
-				if (userDetails.userInformation.roles.includes('admin') || userId == entityId) {
-					checkEntityHierarchy = false
-				}
-
-				const entityDocData = await this.findByUserAndProgram(
-					entityId,
-					programId,
-					programExternalId,
-					userDetails.userInformation.tenantId
-				)
-
-				if (!entityDocData) {
-					return {
-						status: 404,
-						message: 'Program user not found for given entity id',
-						data: [],
-					}
-				}
-
-				if (
-					checkEntityHierarchy &&
-					userId != entityDocData.hierarchy[0].id &&
-					userId != entityDocData.hierarchy[1].id
-				) {
-					return {
-						status: 403,
-						message: 'You are not authorized to access this entity',
-					}
-				}
-
-				immediateCoachId = String(entityDocData.hierarchy[0].id)
-			} else {
-				immediateCoachId = userId
-			}
 			// Find document by userId and either programId or programExternalId
 			const docData = await this.findByUserAndProgram(
-				immediateCoachId,
+				userId,
 				programId,
 				programExternalId,
 				userDetails.userInformation.tenantId
 			)
 
+			// a manager with no programUsers document has nobody assigned yet: empty list, not an error
 			if (!docData) {
+				const empty = { data: [], overview: {} }
 				return {
-					status: 404,
-					message: 'Program user not found',
-					data: [],
+					status: 200,
+					message: 'Entities retrieved successfully',
+					data: empty,
+					result: empty,
+					count: 0,
+					total: 0,
 				}
 			}
 
@@ -224,131 +235,42 @@ module.exports = class ProgramUsersService {
 			let totalCount
 			let usersById = new Map()
 
-			if (useExtensionListSource() && !entityId) {
-				// Participants' own programUsers docs (hierarchy level 0 = this coach) joined with the
-				// userExtension profile snapshot: filter, search, sort and paginate in one Mongo query.
-				const page_ = await programUsersQueries.listAssignedWithProfile({
-					tenantId: userDetails.userInformation.tenantId,
-					programId,
-					programExternalId,
-					managerId: immediateCoachId,
-					level: 0,
-					status,
-					search: searchQuery,
-					meta,
-					sortBy,
-					sortOrder,
-					skip,
-					limit,
-				})
-				totalCount = page_.total
-				paginatedEntities = page_.data.map((row) => {
-					const { metaInformation: rowMeta = {}, profile = {} } = row
-					usersById.set(String(row.userId), toUserDetails(profile, row.userId))
-					return {
-						...rowMeta,
-						userId: row.userId,
-						name: rowMeta.name || info.name,
-						entityId: rowMeta.entityId || info.entityId,
-						status: row.status,
-					}
-				})
-				await labelUserDetails(userDetails.userInformation.tenantId, [...usersById.values()])
-			} else {
-				// Get entities from the found document
-				let filteredEntities = docData.entities || []
-
-				// Filter by specific entityId if provided
-				if (entityId) {
-					filteredEntities = filteredEntities.filter(
-						(entity) => entity.userId === entityId || entity.entityId === entityId
-					)
-					if (filteredEntities.length === 0) {
-						return {
-							status: 200,
-							message: 'Entity not found',
-							data: { data: [], overview: docData.overview || {} },
-							result: { data: [], overview: docData.overview || {} },
-						}
-					}
+			// Participants' own programUsers docs (hierarchy level 0 = this coach) joined with the
+			// userExtension profile snapshot: filter, search, sort and paginate in one Mongo query.
+			const page_ = await programUsersQueries.listAssignedWithProfile({
+				tenantId: userDetails.userInformation.tenantId,
+				programId,
+				programExternalId,
+				managerId: userId,
+				level: levels, // hierarchy level(s) the manager sits at: 0 = direct reports, 1 = their reports
+				status,
+				search: searchQuery,
+				meta,
+				sortBy,
+				sortOrder,
+				skip,
+				limit,
+			})
+			totalCount = page_.total
+			paginatedEntities = page_.data.map((row) => {
+				const { metaInformation: rowMeta = {}, profile = {} } = row
+				usersById.set(String(row.userId), toUserDetails(profile, row.userId))
+				return {
+					...rowMeta, // programUsers.metaInformation (keys below take precedence)
+					name: profile.name || rowMeta.name, // userExtension, else program record
+					userId: row.userId, // userExtension.userId
+					entityId: profile.entityId || rowMeta.entityId, // userExtension, else program record
+					status: row.status, // programUsers.status
+					hierarchy: row.hierarchy || [],
+					overview: row.overview || {}, // programUsers.overview (e.g. counts by status)
 				}
+			})
+			await labelUserDetails(userDetails.userInformation.tenantId, [...usersById.values()].filter(Boolean))
 
-				// Reassigned entries are history on the former LC: hide them unless a status filter asks for them
-				if (
-					!(
-						typeof status === 'string' &&
-						status
-							.split(',')
-							.map((x) => x.trim())
-							.includes('REASSIGNED')
-					)
-				) {
-					filteredEntities = filteredEntities.filter((entity) => entity.status !== 'REASSIGNED')
-				}
-
-				// Filter by status if provided (supports comma-separated values)
-				if (status) {
-					// Parse comma-separated status values into an array
-					const statusArray =
-						typeof status === 'string'
-							? status
-									.split(',')
-									.map((s) => s.trim())
-									.filter((s) => s.length > 0)
-							: [status]
-
-					filteredEntities = filteredEntities.filter((entity) => statusArray.includes(entity.status))
-				}
-
-				// Filter by search query if provided
-				if (searchQuery) {
-					const lowerSearch = searchQuery.toLowerCase()
-					filteredEntities = filteredEntities.filter((entity) => {
-						// Assuming entity has a 'name' field to search against
-						return entity.name && entity.name.toLowerCase().includes(lowerSearch)
-					})
-				}
-
-				// Apply pagination
-				totalCount = filteredEntities.length
-				paginatedEntities = filteredEntities.slice(skip, skip + limit)
-
-				const userIds = paginatedEntities.map((entity) => entity.userId).filter(Boolean)
-				// Fetch user details from user service
-				// Use page=1 and limit=userIds.length because entities are already paginated above;
-				// passing the original page/limit would cause the user service to paginate again and
-				// skip results (e.g. page=2 with 5 IDs would skip all 5 and return nothing).
-				const { success, data } =
-					(await userService.accountSearch(
-						userIds,
-						userDetails.userInformation.tenantId,
-						'all',
-						[],
-						searchQuery,
-						1,
-						Math.max(userIds.length, 1),
-						meta,
-						sortBy,
-						sortOrder
-					)) || {}
-
-				// Throw error if no valid users returned from service
-				if (!success || !data || data.count === 0) {
-					return {
-						success: true,
-						status: 200,
-						message: 'No valid users found for the provided entity user IDs.',
-						data: { data: [], overview: docData.overview || {} },
-						result: { data: [], overview: docData.overview || {} },
-					}
-				}
-				data.data.forEach((user) => usersById.set(String(user.id), user))
-			}
-
-			const entityHierarchy = {
-				0: immediateCoachId,
-				1: docData.hierarchy?.[0]?.id,
-			}
+			// const entityHierarchy = {
+			// 	0: userId,
+			// 	1: docData.hierarchy?.[0]?.id,
+			// }
 
 			// Get list of pending Requests for the participants
 			const entityIds = paginatedEntities.map((entity) => entity.entityId).filter(Boolean)
@@ -384,17 +306,21 @@ module.exports = class ProgramUsersService {
 				const userData = usersById.get(String(entity.userId))
 				return {
 					...entity,
-					hierarchy: entityHierarchy,
 					userDetails: userData || null,
 					pendingChangeRequest: pendingByEntityId.get(entity.entityId) || [],
 				}
 			})
 
+			const ret = {
+				data: filteredData,
+				overview: docData.overview || {},
+			}
+
 			return {
 				status: 200,
 				message: 'Entities retrieved successfully',
-				data: { data: filteredData, overview: docData.overview || {} },
-				result: { data: filteredData, overview: docData.overview || {} },
+				data: ret,
+				result: ret,
 				count: filteredData.length,
 				total: totalCount,
 			}
@@ -678,6 +604,58 @@ module.exports = class ProgramUsersService {
 			throw error
 		}
 	}
+	/**
+	 * Users of a program who still have no manager above them, for the given role titles
+	 * (e.g. ['org_admin'] = coaches not yet mapped to a supervisor, ['user'] = participants not yet assigned to a coach).
+	 * "Unassigned" = no programUsers doc for the program, or a doc whose hierarchy is empty
+	 * (assignUsers writes the manager into the assignee's hierarchy). Always read from userExtension.
+	 * @method
+	 * @name getUnassignedUsers
+	 * @param {String} programId - program ID (optional)
+	 * @param {String} programExternalId - program external ID (optional)
+	 * @param {Object} userDetails - logged-in user details
+	 * @param {Array<String>} type - role titles to list
+	 * @param {Object} filters - profile filters (province, site, ...)
+	 * @returns {Object} unassigned users with pagination info
+	 */
+	static async getUnassignedUsers(
+		programId,
+		programExternalId,
+		userDetails,
+		type = [],
+		page = 1,
+		limit = 20,
+		search = '',
+		filters = {},
+		sortOrder = 'asc'
+	) {
+		const tenantId = userDetails.userInformation.tenantId
+		const page_ = await programUsersQueries.listUnassignedWithProfile({
+			tenantId,
+			programId,
+			programExternalId,
+			roles: type,
+			search,
+			meta: filters,
+			sortOrder,
+			skip: (page - 1) * limit,
+			limit,
+		})
+		// one entry per user: profile details + the program record's status / hierarchy
+		const users = page_.data.map((row) => ({
+			...(toUserDetails(row.profile, row.userId) || { id: row.userId }),
+			status: row.status,
+			hierarchy: row.hierarchy || [],
+		}))
+		await labelUserDetails(tenantId, users)
+		return {
+			success: true,
+			status: 200,
+			message: 'Unassigned users retrieved successfully',
+			result: { data: users, count: page_.total, total: page_.total },
+		}
+	}
+
 	/**
 	 * Find program user by userId and either programId or programExternalId
 	 * @method

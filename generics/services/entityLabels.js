@@ -88,11 +88,6 @@ async function labelUserDetails(tenantId, detailsList) {
 		ARRAY_KEYS.forEach((k) => {
 			if (Array.isArray(d[k])) d[k] = d[k].map(toObj)
 		})
-		// meta mirrors the labelled values
-		d.meta = { ...(d.meta || {}) }
-		;[...SINGLE_KEYS, ...ARRAY_KEYS].forEach((k) => {
-			if (d[k] !== undefined) d.meta[k] = d[k]
-		})
 	})
 }
 
