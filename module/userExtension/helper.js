@@ -912,11 +912,17 @@ module.exports = class UserExtensionHelper {
 			externalId: `${tenantId}-${resolvedOrgId || 'NA'}-${userId}`,
 			createdBy: String(actor),
 			orgIds: resolvedOrgId ? [resolvedOrgId] : [],
+			// schema defaults, set by hand: setDefaultsOnInsert would also insert the default
+			// metaInformation: {} and conflict with the metaInformation.<key> paths in $set
+			status: 'active',
+			isDeleted: false,
+			wishlist: [],
+			programRoleMapping: [],
 		}
 		const doc = await userExtensionsQueries.findAndUpdate(
 			{ userId: String(userId), tenantId },
 			{ $set: set, $setOnInsert: setOnInsert },
-			{ new: true, upsert: true, setDefaultsOnInsert: true }
+			{ new: true, upsert: true, setDefaultsOnInsert: false }
 		)
 		// The entity is created by the user-creation flow; link it here (best effort - on create the
 		// entity may not exist yet, assignUsers / the backfill link it later).

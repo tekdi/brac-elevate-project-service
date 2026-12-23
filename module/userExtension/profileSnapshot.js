@@ -44,7 +44,7 @@ function decryptIfEncrypted(value) {
 }
 
 const META_KEYS = ['dob', 'national_id', 'gender', 'province', 'site', 'work_provinces', 'work_sites']
-const PII_KEYS = ['email', 'phone', 'alternative_phone']
+const PII_KEYS = ['email', 'phone']
 
 const looksEncrypted = (value) => /^[0-9a-f]+$/i.test(value) && value.length % 32 === 0
 
