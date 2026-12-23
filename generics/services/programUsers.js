@@ -134,6 +134,36 @@ module.exports = class ProgramUsersService {
 	}
 
 	/**
+	 * Pending change requests for the given entities, grouped by entityId.
+	 * Best-effort: a lookup failure returns an empty map instead of blocking the caller.
+	 * @param {Array<String>} entityIds - entityId values (as stored on changeRequests.entityId)
+	 * @param {String} tenantId
+	 * @param {String} programId - optional
+	 * @param {String} programExternalId - optional (used when programId is absent)
+	 * @returns {Promise<Map<String, Array>>}
+	 */
+	static async _pendingChangeRequestsByEntityId(entityIds, tenantId, programId, programExternalId) {
+		const pendingByEntityId = new Map()
+		try {
+			const filters = { status: 'PENDING', tenantId }
+			if (programId) {
+				filters.programId = programId
+			} else if (programExternalId) {
+				filters.programExternalId = programExternalId
+			}
+			const pending = await changeRequestsService.findByEntityIds(entityIds.filter(Boolean), filters)
+			for (const cr of pending) {
+				const existing = pendingByEntityId.get(cr.entityId) || []
+				existing.push(cr)
+				pendingByEntityId.set(cr.entityId, existing)
+			}
+		} catch (error) {
+			console.error('[Pending ChangeRequest Lookup Error]', error.message || error)
+		}
+		return pendingByEntityId
+	}
+
+	/**
 	 * Details of ONE entity (participant / coach) of a program: its programUsers record joined with the
 	 * userExtension profile. Access: admin, the entity itself, or a user in the entity's hierarchy (level 0 or 1).
 	 * @method
@@ -142,7 +172,7 @@ module.exports = class ProgramUsersService {
 	 * @param {String} programExternalId - program external ID (optional)
 	 * @param {String} entityId - userId of the entity
 	 * @param {Object} userDetails - logged-in user details
-	 * @returns {Object} { status, message, result } - result = { name, userId, entityId, status, hierarchy, overview, userDetails, ...programUsers.metaInformation }
+	 * @returns {Object} { status, message, result } - result = { name, userId, entityId, status, hierarchy, overview, userDetails, pendingChangeRequest, ...programUsers.metaInformation }
 	 */
 	static async entityDetails(programId, programExternalId, entityId, userDetails) {
 		const tenantId = userDetails.userInformation.tenantId
@@ -162,6 +192,13 @@ module.exports = class ProgramUsersService {
 		const ext = await userExtensionQueries.findOne({ userId: String(entityId), tenantId }, ['metaInformation'])
 		const userProfile = toUserDetails(ext && ext.metaInformation, entityId) || { id: entityId }
 		await labelUserDetails(tenantId, [userProfile])
+		const profileEntityId = userProfile.entityId || (entityDocData.metaInformation || {}).entityId
+		const pendingByEntityId = await this._pendingChangeRequestsByEntityId(
+			[profileEntityId],
+			tenantId,
+			programId,
+			programExternalId
+		)
 		const details = {
 			...(entityDocData.metaInformation || {}), // programUsers.metaInformation (keys below take precedence)
 			name: userProfile.name || (entityDocData.metaInformation || {}).name, // userExtension, else program record
@@ -171,6 +208,7 @@ module.exports = class ProgramUsersService {
 			hierarchy,
 			overview: entityDocData.overview || {}, // programUsers.overview (e.g. counts by status)
 			userDetails: userProfile, // userExtension.metaInformation (decrypted, labelled)
+			pendingChangeRequest: pendingByEntityId.get(profileEntityId) || [], // PENDING changeRequests for this entity
 		}
 		return { status: 200, message: 'Entity details retrieved successfully', result: details }
 	}
@@ -275,31 +313,12 @@ module.exports = class ProgramUsersService {
 			// Get list of pending Requests for the participants
 			const entityIds = paginatedEntities.map((entity) => entity.entityId).filter(Boolean)
 
-			let pendingByEntityId = new Map()
-			try {
-				const changeRequestFilters = {
-					status: 'PENDING',
-					tenantId: userDetails.userInformation.tenantId,
-				}
-				if (programId) {
-					changeRequestFilters.programId = programId
-				} else if (programExternalId) {
-					changeRequestFilters.programExternalId = programExternalId
-				}
-
-				const changesPendingForApproval = await changeRequestsService.findByEntityIds(
-					entityIds,
-					changeRequestFilters
-				)
-				for (const cr of changesPendingForApproval) {
-					const existing = pendingByEntityId.get(cr.entityId) || []
-					existing.push(cr)
-					pendingByEntityId.set(cr.entityId, existing)
-				}
-			} catch (error) {
-				// Best-effort: a changeRequests lookup failure shouldn't block the entities list.
-				console.error('[Pending ChangeRequest Lookup Error]', error.message || error)
-			}
+			const pendingByEntityId = await this._pendingChangeRequestsByEntityId(
+				entityIds,
+				userDetails.userInformation.tenantId,
+				programId,
+				programExternalId
+			)
 
 			// Map accountSearch data with entity data from docData and filter by searchQuery
 			const filteredData = paginatedEntities.map((entity) => {

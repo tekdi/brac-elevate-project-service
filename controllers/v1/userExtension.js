@@ -172,18 +172,20 @@ module.exports = class UserExtension extends Abstract {
 	updateProfile(req) {
 		return new Promise(async (resolve, reject) => {
 			try {
-				const { userId, profile } = req.body || {}
-				if (!userId || !profile || typeof profile !== 'object') {
+				const { userId, tenantId, entityId, entityType, profile } = req.body || {}
+				if (!userId || !tenantId || !entityId || !profile || typeof profile !== 'object') {
 					throw {
 						status: HTTP_STATUS_CODE.bad_request.status,
-						message: 'userId and profile are required',
+						message: 'userId, tenantId, entityId and profile are required',
 					}
 				}
-				const { userInformation } = req.userDetails
-				const doc = await userExtensionHelper.syncProfile(userId, userInformation.tenantId, profile, {
+				const userInformation = req.body.userInformation || {}
+				const doc = await userExtensionHelper.syncProfile(userId, tenantId, profile, {
 					orgId: userInformation.organizationCode || userInformation.orgId,
 					actor: userInformation.userId,
 				})
+				// the entity is already known here: store the link instead of looking it up
+				await userExtensionHelper.saveEntityReference(userId, tenantId, entityId, entityType)
 				return resolve({
 					message: 'User profile synced successfully',
 					result: { userId: doc?.userId, synced: true },
