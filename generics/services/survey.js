@@ -9,6 +9,7 @@
 const request = require('request')
 
 const SURVEY_SERVICE_URL = process.env.SURVEY_SERVICE_URL
+const SURVEY_SERVICE_URL_INTERNAL = process.env.SURVEY_SERVICE_URL_INTERNAL
 
 /**
  * Create Child solutions for survey and observation
@@ -443,9 +444,10 @@ const programsDocument = function (filterQuery, fieldsArray) {
  */
 const reassignObservationCreator = function (data) {
 	return new Promise((resolve) => {
-		if (!SURVEY_SERVICE_URL) return resolve({ success: false, message: 'SURVEY_SERVICE_URL is not set' })
+		if (!SURVEY_SERVICE_URL_INTERNAL)
+			return resolve({ success: false, message: 'SURVEY_SERVICE_URL_INTERNAL is not set' })
 		request.post(
-			SURVEY_SERVICE_URL + CONSTANTS.endpoints.REASSIGN_OBSERVATION_CREATOR,
+			SURVEY_SERVICE_URL_INTERNAL + CONSTANTS.endpoints.REASSIGN_OBSERVATION_CREATOR,
 			{
 				headers: {
 					'content-type': 'application/json',
