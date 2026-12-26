@@ -15,77 +15,7 @@
  * @param {Object} user - user data in any of the shapes above
  * @returns {Object} metaInformation fields (only keys present in `user` are returned)
  */
-const crypto = require('crypto')
-
-// Same cipher user-service uses for email and phone (AES, fixed IV, hex). Same env variable names, same values.
-let warned = false
-function decryptIfEncrypted(value) {
-	if (typeof value !== 'string' || value.trim() === '') return value
-	const {
-		EMAIL_ID_ENCRYPTION_KEY: key,
-		EMAIL_ID_ENCRYPTION_IV: iv,
-		EMAIL_ID_ENCRYPTION_ALGORITHM: algorithm,
-	} = process.env
-	if (!key || !iv || !algorithm) {
-		if (!warned) {
-			warned = true
-			console.warn('[profileSnapshot] EMAIL_ID_ENCRYPTION_KEY/IV/ALGORITHM not set: email/phone kept as received')
-		}
-		return value
-	}
-	// ciphertext is hex in whole 16-byte blocks; anything else is already plain text
-	if (!/^[0-9a-f]+$/i.test(value) || value.length % 32 !== 0) return value
-	try {
-		const decipher = crypto.createDecipheriv(algorithm, Buffer.from(key, 'hex'), Buffer.from(iv, 'hex'))
-		return decipher.update(value, 'hex', 'utf-8') + decipher.final('utf-8')
-	} catch (e) {
-		return value
-	}
-}
-
 const META_KEYS = ['dob', 'national_id', 'gender', 'province', 'site', 'work_provinces', 'work_sites']
-const PII_KEYS = ['email', 'phone']
-
-const looksEncrypted = (value) => /^[0-9a-f]+$/i.test(value) && value.length % 32 === 0
-
-function cipherParams() {
-	const {
-		EMAIL_ID_ENCRYPTION_KEY: key,
-		EMAIL_ID_ENCRYPTION_IV: iv,
-		EMAIL_ID_ENCRYPTION_ALGORITHM: algorithm,
-	} = process.env
-	if (!key || !iv || !algorithm) return null
-	return { key: Buffer.from(key, 'hex'), iv: Buffer.from(iv, 'hex'), algorithm }
-}
-
-/**
- * Value as user-service stores it: already encrypted values are kept, plain text is encrypted
- * (same cipher, lower-cased + trimmed like user-service does for email/phone).
- */
-function encryptIfPlain(value) {
-	if (typeof value !== 'string' || value.trim() === '') return value
-	if (looksEncrypted(value.trim())) return value.trim()
-	const params = cipherParams()
-	if (!params) {
-		if (!warned) {
-			warned = true
-			console.warn('[profileSnapshot] EMAIL_ID_ENCRYPTION_KEY/IV/ALGORITHM not set: email/phone kept as received')
-		}
-		return value
-	}
-	const cipher = crypto.createCipheriv(params.algorithm, params.key, params.iv)
-	return cipher.update(value.trim().toLowerCase(), 'utf-8', 'hex') + cipher.final('hex')
-}
-
-/** Copy of a stored snapshot with email/phone readable (for API responses only; never persisted). */
-function decryptProfile(info) {
-	if (!info || typeof info !== 'object') return info
-	const out = { ...info }
-	PII_KEYS.forEach((k) => {
-		if (out[k]) out[k] = decryptIfEncrypted(out[k])
-	})
-	return out
-}
 
 function buildMetaInformation(user = {}) {
 	const DROP = new Set([
@@ -155,22 +85,17 @@ function buildMetaInformation(user = {}) {
 		})
 	}
 
-	// email / phone stay encrypted at rest (same format as user-service); decrypted only when a list is returned
-	PII_KEYS.forEach((k) => {
-		if (info[k]) info[k] = encryptIfPlain(info[k])
-	})
-
 	if (typeof info.name === 'string') info.name_lower = info.name.toLowerCase()
 	return info
 }
 
 /**
  * A stored snapshot as the user object the portal already understands (user-service account/search shape):
- * decrypted email/phone, `meta`, and `user_organizations[].roles[].role` so role badges, status badges
+ * `meta`, and `user_organizations[].roles[].role` so role badges, status badges
  * and the profile modal keep working.
  */
 function toUserDetails(snapshot, userId) {
-	const info = decryptProfile(snapshot)
+	const info = snapshot
 	if (!info || Object.keys(info).length === 0) return null
 	const roles = Array.isArray(info.roles) ? info.roles : []
 	return {
@@ -179,4 +104,4 @@ function toUserDetails(snapshot, userId) {
 	}
 }
 
-module.exports = { buildMetaInformation, decryptIfEncrypted, encryptIfPlain, decryptProfile, toUserDetails }
+module.exports = { buildMetaInformation, toUserDetails }
